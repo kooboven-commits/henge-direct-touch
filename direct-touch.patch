@@ -89,7 +89,7 @@ index 0000000..604468e
 +#endif
 +#endif
 diff --git a/devices/xhci.c b/devices/xhci.c
-index c355628..96b4a14 100644
+index c355628..0607d98 100644
 --- a/devices/xhci.c
 +++ b/devices/xhci.c
 @@ -1,3 +1,4 @@
@@ -180,7 +180,20 @@ index c355628..96b4a14 100644
          uint32_t i = (uint32_t)(off - XECP) / 4;
          v = ext[i];
          if (size == 8 && i + 1 < 4) v |= (uint64_t)ext[i + 1] << 32;
-@@ -1112,6 +1137,14 @@ void hv_xhci_touch_button(HvXhci *x, int down) {
+@@ -1039,8 +1064,11 @@ static void tp_queue(HvXhci *x, uint32_t ts_ms) {
+     /* Strictly increasing: two frames with the same timestamp would give the guest a
+        zero time delta (speed = distance / 0) and it can throw the frame away. */
+     uint32_t now = ts_ms ? ts_ms : tp_now_ms();
+-    x->tp_ts = now > x->tp_ts ? now : x->tp_ts + 1;
++    x->tp_ts = !x->tp_ts || (int32_t)(now - x->tp_ts) > 0 ? now : x->tp_ts + 1;
+     int len = tp_build_report(x, r);
++    /* A busy guest can fall behind 120 Hz Pencil and finger updates. Keep
++       the newest state, including stop and empty frames after the last lift. */
++    if (x->tp_rtail - x->tp_rhead >= HV_TP_REPORTS) x->tp_rhead++;
+     if (x->tp_rtail - x->tp_rhead < HV_TP_REPORTS) {
+         unsigned at = x->tp_rtail % HV_TP_REPORTS;
+         memcpy(x->tp_reports[at], r, (size_t)len);
+@@ -1112,6 +1140,14 @@ void hv_xhci_touch_button(HvXhci *x, int down) {
      hv_machine_wake(x->m);
  }
  
@@ -275,12 +288,12 @@ index 934ce9c..58fc11c 100644
  void hv_vm_mouse_hwheel(int dx);
 diff --git a/ios/Henge/DirectTouchInput.swift b/ios/Henge/DirectTouchInput.swift
 new file mode 100644
-index 0000000..ad5162f
+index 0000000..153fce0
 --- /dev/null
 +++ b/ios/Henge/DirectTouchInput.swift
-@@ -0,0 +1,122 @@
+@@ -0,0 +1,382 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
-+// Pure input state. Coordinates are in the local touch overlay, not UIScreen.
++// Deterministic input translator. No UIKit, guest access, or timers here.
 +import Foundation
 +import CoreGraphics
 +
@@ -298,18 +311,101 @@ index 0000000..ad5162f
 +    }
 +}
 +
++struct TouchOptions: Equatable {
++    var immediateDrag = false
++    var momentum = true
++    var reverse = false
++    var edges = true
++    var editing = false
++    var speed = 1.0
++    var holdDelay = 0.32
++}
++
++enum TouchCommand: String, Equatable, CaseIterable {
++    case keyboard, controls, palette, search, mission, windows, previousSpace, nextSpace
++    case desktop, switchApp, fullscreen, minimize, dock, menu, undo, redo, copy, paste, selectAll
++    case zoomIn, zoomOut, actualSize, escape, find, save, newTab, back, forward
++
++    // USB HID keyboard usages in press order. UI-only actions emit no keys.
++    var keys: [UInt8] {
++        let cmd: UInt8 = 0xe3, ctrl: UInt8 = 0xe0, shift: UInt8 = 0xe1
++        switch self {
++        case .keyboard, .controls, .palette: return []
++        case .search: return [cmd, 0x2c]
++        case .mission: return [ctrl, 0x52]
++        case .windows: return [ctrl, 0x51]
++        case .previousSpace: return [ctrl, 0x50]
++        case .nextSpace: return [ctrl, 0x4f]
++        case .desktop: return [0x44]
++        case .switchApp: return [cmd, 0x2b]
++        case .fullscreen: return [ctrl, cmd, 0x09]
++        case .minimize: return [cmd, 0x10]
++        case .dock: return [ctrl, 0x3c]
++        case .menu: return [ctrl, 0x3b]
++        case .undo: return [cmd, 0x1d]
++        case .redo: return [shift, cmd, 0x1d]
++        case .copy: return [cmd, 0x06]
++        case .paste: return [cmd, 0x19]
++        case .selectAll: return [cmd, 0x04]
++        case .zoomIn: return [cmd, 0x2e]
++        case .zoomOut: return [cmd, 0x2d]
++        case .actualSize: return [cmd, 0x27]
++        case .escape: return [0x29]
++        case .find: return [cmd, 0x09]
++        case .save: return [cmd, 0x16]
++        case .newTab: return [cmd, 0x17]
++        case .back: return [cmd, 0x2f]
++        case .forward: return [cmd, 0x30]
++        }
++    }
++}
++
++enum TouchOutput: Equatable {
++    case tablet(TabletSample)
++    case pad(TouchFrame)
++    case command(TouchCommand)
++}
++
++struct TouchFrame: Equatable {
++    enum Phase { case down, move, up }
++    var phase: Phase
++    var points: [CGPoint]
++    var time: TimeInterval
++    var timestamp: UInt32 { UInt32(truncatingIfNeeded: Int64(time * 1000)) }
++
++    // Scale equally on both axes. A circle must remain a circle during rotation.
++    static func sensor(_ points: [CGPoint], in rect: CGRect) -> [CGPoint] {
++        let scale = min(8134 / max(rect.width, 1), 5206 / max(rect.height, 1))
++        return points.map {
++            let x = ($0.x - rect.midX) * scale + 4067
++            let y = ($0.y - rect.midY) * scale + 2603
++            return CGPoint(x: min(8134, max(0, x)).rounded(), y: min(5206, max(0, y)).rounded())
++        }
++    }
++}
++
 +struct DirectTouchInput {
-+    enum Mode { case idle, waiting, dragging, scrolling, suppressed }
-+    static let holdDelay: TimeInterval = 0.34
++    enum Mode { case idle, waiting, held, dragging, scrolling, gliding, pad, suppressed }
++    var options = TouchOptions()
 +    private(set) var mode: Mode = .idle
 +    private var rect: CGRect = .zero
++    private var initial = [CGPoint]()
++    private var lastPad = [CGPoint]()
 +    private var origin: CGPoint = .zero
 +    private var previous: CGPoint = .zero
 +    private var travel: CGPoint = .zero
++    private var velocity: CGPoint = .zero
 +    private var target = TabletSample(x: 0, y: 0)
++    private var began: TimeInterval = 0
++    private var lastMotion: TimeInterval = 0
++    private var glideStart: TimeInterval = 0
 +    private var pen = false
-+    private var pair = false
-+    var flipScroll = false
++    private var followTap = false
++    private var braking = false
++    private var lastTap: (point: CGPoint, time: TimeInterval)?
++    private var count: Int { initial.count }
++    var canHold: Bool { mode == .waiting && count == 1 && !pen && !braking && !options.immediateDrag }
++    var isGliding: Bool { mode == .gliding }
 +
 +    static func sample(_ p: CGPoint, in r: CGRect) -> TabletSample? {
 +        guard r.width > 0, r.height > 0, p.x.isFinite, p.y.isFinite else { return nil }
@@ -320,243 +416,481 @@ index 0000000..ad5162f
 +                            y: axis((p.y - r.minY) / r.height))
 +    }
 +
-+    mutating func begin(_ p: CGPoint, in r: CGRect, pencil: Bool) -> [TabletSample] {
-+        let release = cancel()
-+        guard r.contains(p), let s = Self.sample(p, in: r) else {
++    static func center(_ points: [CGPoint]) -> CGPoint {
++        var c = CGPoint.zero
++        for p in points { c.x += p.x; c.y += p.y }
++        let n = CGFloat(max(1, points.count))
++        return CGPoint(x: c.x / n, y: c.y / n)
++    }
++
++    static func span(_ points: [CGPoint]) -> CGFloat {
++        let c = center(points)
++        return points.reduce(CGFloat.zero) { $0 + distance($1, c) } / CGFloat(max(points.count, 1))
++    }
++
++    private static func distance(_ a: CGPoint, _ b: CGPoint) -> CGFloat { hypot(a.x - b.x, a.y - b.y) }
++
++    // Called once per set of new contacts. Keep the same order until first lift.
++    mutating func begin(_ points: [CGPoint], in r: CGRect, at time: TimeInterval, pencil: Bool = false) -> [TouchOutput] {
++        let wasGliding = isGliding
++        let precedingTap = lastTap
++        let result = cancel(at: time)
++        guard !points.isEmpty, points.count <= 4, !pencil || points.count == 1,
++              points.allSatisfy({ r.contains($0) }) else {
 +            mode = .suppressed
-+            return release
++            return result
 +        }
-+        target = s
-+        origin = p
-+        previous = p
 +        rect = r
-+        pen = pencil
-+        pair = false
++        initial = points
++        origin = Self.center(points)
++        previous = origin
++        began = time
++        lastMotion = time
++        velocity = .zero
 +        travel = .zero
++        pen = pencil
++        braking = wasGliding && !pencil && count == 1
++        followTap = false
++        var anchor = origin
++        if !pen && !braking && count == 1, let tap = precedingTap,
++           time >= tap.time, time - tap.time <= 0.31, Self.distance(origin, tap.point) < 15 {
++            // Stabilise the location of double taps on tiny Finder icons.
++            followTap = true
++            anchor = tap.point
++        }
++        guard let sample = Self.sample(anchor, in: r) else { mode = .suppressed; return result }
++        target = sample
 +        mode = .waiting
-+        return release + [s]
++        return result + (count <= 2 ? [.tablet(sample)] : [])
 +    }
 +
-+    mutating func second(_ midpoint: CGPoint) -> [TabletSample] {
-+        guard !pen, !pair, mode == .waiting, rect.contains(midpoint),
-+              let s = Self.sample(midpoint, in: rect) else { return suppress() }
-+        pair = true
-+        previous = midpoint
-+        origin = midpoint
-+        target = s
-+        return [s]
++    mutating func addContacts(_ points: [CGPoint], at time: TimeInterval) -> [TouchOutput] {
++        guard !pen, points.count > count,
++              mode == .waiting || mode == .held || (mode == .scrolling && time - began < 0.11)
++        else { return suppress(at: time) }
++        return begin(points, in: rect, at: time)
 +    }
 +
-+    mutating func hold() -> [TabletSample] {
-+        guard mode == .waiting, !pair else { return [] }
-+        mode = .dragging
-+        return [target.pressing(1)]
++    mutating func hold() {
++        if canHold { mode = .held }
 +    }
 +
-+    mutating func move(_ p: CGPoint) -> [TabletSample] {
-+        guard mode != .idle, mode != .suppressed, let s = Self.sample(p, in: rect) else { return [] }
-+        var out = [TabletSample]()
-+        if mode == .waiting {
-+            let d = hypot(p.x - origin.x, p.y - origin.y)
-+            if d < (pen ? 2 : 7) { return [] }
-+            if pen { out = hold() } else { mode = .scrolling }
++    mutating func move(_ points: [CGPoint], at time: TimeInterval) -> [TouchOutput] {
++        guard mode != .idle, mode != .suppressed, mode != .gliding else { return [] }
++        guard count == points.count, points.allSatisfy({ $0.x.isFinite && $0.y.isFinite }) else {
++            return suppress(at: time)
++        }
++        if count > 1 { return multi(points, at: time) }
++        let p = points[0]
++        guard let sample = Self.sample(p, in: rect) else { return [] }
++        var result = [TouchOutput]()
++        if mode == .waiting || mode == .held {
++            if canHold && time - began >= options.holdDelay { hold() }
++            let threshold: CGFloat = pen ? 1.5 : (options.immediateDrag || mode == .held ? 4 : 7)
++            let distance = Self.distance(p, origin)
++            if distance < threshold { return [] }
++            if pen || options.immediateDrag || mode == .held || followTap {
++                mode = .dragging
++                result.append(.tablet(target.pressing(1)))
++            } else {
++                if options.edges && !braking, let edge = edgeGesture(to: p, at: time) { return edge }
++                mode = .scrolling
++            }
 +        }
 +        if mode == .dragging {
-+            target = s
-+            return out + [s.pressing(1)]
++            if target != sample {
++                target = sample
++                result.append(.tablet(sample.pressing(1)))
++            }
++            return result
 +        }
-+        // Keep the scroll target under the initial touch, even over nested views.
-+        // Quantise sub-step motion without dropping slow movements.
-+        travel.x += p.x - previous.x
-+        travel.y += p.y - previous.y
++        let dx = p.x - previous.x, dy = p.y - previous.y
++        guard dx != 0 || dy != 0 else { return [] }
++        let dt = max(1.0 / 120, time - lastMotion)
++        let mix: CGFloat = previous == origin || dt > 0.08 ? 1 : 0.42
++        velocity.x += (min(2400, max(-2400, dx / dt)) - velocity.x) * mix
++        velocity.y += (min(2400, max(-2400, dy / dt)) - velocity.y) * mix
++        lastMotion = time
 +        previous = p
-+        let step: CGFloat = 14
-+        let pan = min(8, max(-8, (travel.x / step).rounded(.towardZero)))
-+        let wheel = min(8, max(-8, (travel.y / step).rounded(.towardZero)))
++        return scroll(dx: dx, dy: dy)
++    }
++
++    private mutating func scroll(dx: CGFloat, dy: CGFloat) -> [TouchOutput] {
++        travel.x += dx
++        travel.y += dy
++        let step: CGFloat = 14 / min(2, max(0.4, options.speed))
++        let pan = min(12, max(-12, (travel.x / step).rounded(.towardZero)))
++        let wheel = min(12, max(-12, (travel.y / step).rounded(.towardZero)))
 +        guard wheel != 0 || pan != 0 else { return [] }
 +        travel.x.formTruncatingRemainder(dividingBy: step)
 +        travel.y.formTruncatingRemainder(dividingBy: step)
-+        var scroll = target
-+        scroll.wheel = Int32(flipScroll ? wheel : -wheel)
-+        scroll.pan = Int32(flipScroll ? -pan : pan)
-+        return [scroll]
++        var sample = target
++        sample.wheel = Int32(options.reverse ? wheel : -wheel)
++        sample.pan = Int32(options.reverse ? -pan : pan)
++        return [.tablet(sample)]
 +    }
 +
-+    mutating func end() -> [TabletSample] {
-+        if mode == .waiting {
++    // Exponential coast, bounded in duration even after a delayed display frame.
++    mutating func tick(at time: TimeInterval) -> [TouchOutput] {
++        guard isGliding else { return [] }
++        if time - glideStart > 1.15 || time - lastMotion > 0.15 || hypot(velocity.x, velocity.y) < 65 {
 +            mode = .idle
-+            return [target.pressing(pair ? 2 : 1), target]
++            return []
 +        }
-+        return cancel()
++        let dt = max(0, time - lastMotion)
++        let decay = exp(-6 * dt)
++        lastMotion = time
++        let dx = velocity.x * (1 - decay) / 6
++        let dy = velocity.y * (1 - decay) / 6
++        velocity.x *= decay
++        velocity.y *= decay
++        return scroll(dx: dx, dy: dy)
 +    }
 +
-+    mutating func cancel() -> [TabletSample] {
-+        defer { mode = .idle }
-+        return mode == .dragging ? [target] : []
++    // Edges belong to the guest image, even in a letterboxed window. The first
++    // few points are a dead zone so an ordinary tap on the menu bar stays a tap.
++    private mutating func edgeGesture(to p: CGPoint, at time: TimeInterval) -> [TouchOutput]? {
++        let dx = p.x - origin.x, dy = p.y - origin.y
++        let inset = min(24, min(rect.width, rect.height) * 0.055)
++        let vertical = abs(dy) > abs(dx) * 1.4
++        if vertical && dy > 0 && origin.y - rect.minY < inset {
++            let u = (origin.x - rect.minX) / rect.width
++            if dy < 26 { return [] }
++            mode = .suppressed
++            if u >= 0.8 { return [.command(.palette)] }
++            if u >= 0.35 && u <= 0.65 { return [.command(.search)] }
++            return [.tablet(TabletSample(x: target.x, y: 0))]
++        }
++        if vertical && dy < 0 && rect.maxY - origin.y < inset {
++            if dy > -26 { return [] }
++            mode = .suppressed
++            return [.tablet(TabletSample(x: target.x, y: 32767))]
++        }
++        if -dx > abs(dy) * 1.6 && rect.maxX - origin.x < inset {
++            if dx > -28 { return [] }
++            // Trackpad gesture for Notification Center. Commit both fingers together.
++            mode = .suppressed
++            var burst = [TouchOutput]()
++            for i in 0...6 {
++                let x = 8040 - 345 * i
++                let touches = [CGPoint(x: x, y: 2130), CGPoint(x: x, y: 3070)]
++                burst.append(.pad(TouchFrame(phase: i == 0 ? .down : .move, points: touches,
++                                              time: time - Double(7 - i) * 0.012)))
++            }
++            burst.append(.pad(TouchFrame(phase: .up, points: [.zero, .zero], time: time)))
++            return burst
++        }
++        if dx > abs(dy) * 1.6 && origin.x - rect.minX < inset {
++            if dx < 26 { return [] }
++            mode = .suppressed
++            return [.tablet(TabletSample(x: 0, y: target.y))]
++        }
++        return nil
 +    }
 +
-+    mutating func suppress() -> [TabletSample] {
-+        let release = cancel()
++    private mutating func multi(_ points: [CGPoint], at time: TimeInterval) -> [TouchOutput] {
++        let distances = zip(points, initial).map { Self.distance($0.0, $0.1) }
++        let moved = distances.max() ?? 0
++        if count == 3 {
++            let c = Self.center(points)
++            let dx = c.x - origin.x, dy = c.y - origin.y
++            let spread = Self.span(points) - Self.span(initial)
++            if options.editing && abs(spread) > 32 && abs(spread) > hypot(dx, dy) * 1.4 &&
++                distances.filter({ $0 > 22 }).count >= 2 {
++                mode = .suppressed
++                return [.command(spread < 0 ? .copy : .paste)]
++            }
++            let horizontal = abs(dx) > abs(dy) * 1.4
++            let vertical = abs(dy) > abs(dx) * 1.4
++            guard (horizontal || vertical), max(abs(dx), abs(dy)) >= 50 else { return [] }
++            for (p, q) in zip(points, initial) {
++                let aligned = horizontal ? (p.x - q.x) * (dx > 0 ? 1 : -1) : (p.y - q.y) * (dy > 0 ? 1 : -1)
++                guard aligned >= 22 else { return [] }
++            }
++            mode = .suppressed
++            if vertical { return [.command(dy < 0 ? .mission : .windows)] }
++            if options.editing { return [.command(dx < 0 ? .undo : .redo)] }
++            return [.command(dx < 0 ? .nextSpace : .previousSpace)]
++        }
++        // Keep actual, independently moving fingers. Using only a centroid
++        // would turn an in-place pinch or rotation into a secondary click.
++        var result = [TouchOutput]()
++        if mode != .pad {
++            guard moved >= (count == 4 ? 14 : 6) else { return [] }
++            mode = .pad
++            lastPad = TouchFrame.sensor(initial, in: rect)
++            result.append(.pad(TouchFrame(phase: .down, points: lastPad, time: began)))
++        }
++        let now = TouchFrame.sensor(points, in: rect)
++        if now != lastPad {
++            lastPad = now
++            result.append(.pad(TouchFrame(phase: .move, points: now, time: time)))
++        }
++        return result
++    }
++
++    mutating func end(_ points: [CGPoint], at time: TimeInterval) -> [TouchOutput] {
++        var result = move(points, at: time)
++        if mode == .scrolling && options.momentum && time - lastMotion < 0.075 &&
++            Self.distance(previous, origin) >= 22 && hypot(velocity.x, velocity.y) > 240 {
++            lastMotion = time
++            glideStart = time
++            mode = .gliding
++            return result
++        }
++        if mode == .waiting || mode == .held {
++            let distance = zip(points, initial).map { Self.distance($0.0, $0.1) }.max() ?? 0
++            let age = time - began
++            if count == 1 && !braking && distance < 7 {
++                let isMenu = mode == .held || (canHold && age >= options.holdDelay)
++                result += [.tablet(target.pressing(isMenu ? 2 : 1)), .tablet(target)]
++                if !isMenu && !pen { lastTap = (origin, time) }
++            } else if count == 2 && age < 0.48 && distance < 6 {
++                result += [.tablet(target.pressing(2)), .tablet(target)]
++            } else if count >= 3 && age < 0.58 && distance < 14 {
++                result.append(.command(count == 3 ? .keyboard : .controls))
++            }
++            mode = .idle
++            return result
++        }
++        return result + cancel(at: time)
++    }
++
++    mutating func cancel(at time: TimeInterval) -> [TouchOutput] {
++        defer {
++            mode = .idle
++            initial.removeAll()
++            lastPad.removeAll()
++            lastTap = nil
++        }
++        if mode == .dragging { return [.tablet(target)] }
++        if mode == .pad { return [.pad(TouchFrame(phase: .up, points: lastPad, time: time))] }
++        return []
++    }
++
++    mutating func suppress(at time: TimeInterval) -> [TouchOutput] {
++        let result = cancel(at: time)
 +        mode = .suppressed
-+        return release
++        return result
 +    }
 +}
 diff --git a/ios/Henge/DirectTouchSurface.swift b/ios/Henge/DirectTouchSurface.swift
 new file mode 100644
-index 0000000..7825a34
+index 0000000..7b730e2
 --- /dev/null
 +++ b/ios/Henge/DirectTouchSurface.swift
-@@ -0,0 +1,150 @@
+@@ -0,0 +1,199 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +import SwiftUI
 +import UIKit
 +
-+/// Separate from Trackpad so switching modes never converts a live contact
-+/// into the other device's input. Pointer hardware still uses HardwareMouse.
++/// This view never talks to the VM. The practice page and the running Mac use
++/// exactly the same recognizer with different destinations for its output.
 +struct DirectTouchSurface: UIViewRepresentable {
 +    let screen: CGRect
 +    let enabled: Bool
-+    let flipped: Bool
-+    let onActivity: (Bool) -> Void
++    let options: TouchOptions
++    var onActivity: (Bool) -> Void = { _ in }
++    var onFinish: () -> Void = {}
++    let output: ([TouchOutput]) -> Void
 +
 +    func makeUIView(context: Context) -> Surface { Surface() }
 +    func updateUIView(_ view: Surface, context: Context) {
 +        view.activity = onActivity
-+        view.update(screen: screen, enabled: enabled, flipped: flipped)
++        view.finish = onFinish
++        view.output = output
++        view.update(screen: screen, enabled: enabled, options: options)
 +    }
 +    static func dismantleUIView(_ view: Surface, coordinator: ()) { view.stop() }
 +
 +    final class Surface: UIView, UIPointerInteractionDelegate {
 +        var activity: ((Bool) -> Void)?
++        var finish: (() -> Void)?
++        var output: (([TouchOutput]) -> Void)?
 +        private var screen: CGRect = .zero
 +        private var input = DirectTouchInput()
 +        private var contacts = [UITouch]()
-+        private var enabled = true
++        private var enabled = false
 +        private var timer: Timer?
-+        private var maximum = 0
-+        private var start: TimeInterval = 0
-+        private var hasEnded = false
-+        private var revealOK = true
-+        private var starts = [ObjectIdentifier: CGPoint]()
++        private var ended = false
++        private let ring = CAShapeLayer()
 +
 +        override init(frame: CGRect) {
 +            super.init(frame: frame)
 +            isMultipleTouchEnabled = true
 +            addInteraction(UIPointerInteraction(delegate: self))
++            let hover = UIHoverGestureRecognizer(target: self, action: #selector(pencilHover(_:)))
++            hover.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
++            hover.cancelsTouchesInView = false
++            addGestureRecognizer(hover)
++            ring.path = UIBezierPath(ovalIn: CGRect(x: -25, y: -25, width: 50, height: 50)).cgPath
++            ring.fillColor = UIColor.systemCyan.withAlphaComponent(0.12).cgColor
++            ring.strokeColor = UIColor.systemCyan.cgColor
++            ring.lineWidth = 3
++            ring.shadowRadius = 3
++            ring.shadowOpacity = 0.55
++            ring.shadowOffset = .zero
++            ring.isHidden = true
++            layer.addSublayer(ring)
 +        }
 +
 +        required init?(coder: NSCoder) { fatalError("init(coder:) unavailable") }
++        override var editingInteractionConfiguration: UIEditingInteractionConfiguration { .none }
++
 +        func pointerInteraction(_ interaction: UIPointerInteraction, styleFor region: UIPointerRegion) -> UIPointerStyle? {
 +            .hidden()
 +        }
 +
-+        func update(screen: CGRect, enabled: Bool, flipped: Bool) {
-+            if !enabled || self.screen.size != screen.size { stop() }
++        func update(screen: CGRect, enabled: Bool, options: TouchOptions) {
++            if !enabled || self.screen != screen || input.options != options { stop() }
 +            self.screen = screen
 +            self.enabled = enabled
-+            input.flipScroll = flipped
++            input.options = options
 +        }
 +
-+        private func send(_ samples: [TabletSample]) {
-+            for s in samples { henge_vm_tablet(s.x, s.y, s.buttons, s.wheel, s.pan) }
++        private func send(_ events: [TouchOutput]) {
++            if !events.isEmpty { output?(events) }
 +        }
++
++        @objc private func pencilHover(_ hover: UIHoverGestureRecognizer) {
++            guard enabled, contacts.isEmpty, !input.isGliding,
++                  hover.state == .began || hover.state == .changed else { return }
++            let p = hover.location(in: self)
++            if screen.contains(p), let sample = DirectTouchInput.sample(p, in: screen) {
++                send([.tablet(sample)])
++            }
++        }
++
++        private var points: [CGPoint] { contacts.map { $0.location(in: self) } }
++        private var drawing: Bool { contacts.first?.type == .pencil }
++
 +        private func disarm() {
 +            timer?.invalidate()
 +            timer = nil
++            ring.isHidden = true
 +        }
-+        private func arm() {
-+            disarm()
-+            let t = Timer(timeInterval: DirectTouchInput.holdDelay, repeats: false) { [weak self] _ in
++
++        private func armHold() {
++            guard input.canHold else { return }
++            let t = Timer(timeInterval: input.options.holdDelay, repeats: false) { [weak self] _ in
 +                MainActor.assumeIsolated {
-+                    guard let self, self.enabled, self.contacts.count == 1, !self.hasEnded else { return }
-+                    let press = self.input.hold()
-+                    self.send(press)
-+                    if !press.isEmpty { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
++                    guard let self, self.enabled, self.contacts.count == 1, !self.ended,
++                          self.input.canHold, let p = self.points.first else { return }
++                    self.input.hold()
++                    CATransaction.begin()
++                    CATransaction.setDisableActions(true)
++                    self.ring.position = p
++                    self.ring.isHidden = false
++                    CATransaction.commit()
++                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
 +                }
 +            }
 +            timer = t
 +            RunLoop.main.add(t, forMode: .common)
 +        }
 +
-+        private var point: CGPoint {
-+            let sum = contacts.reduce(CGPoint.zero) { p, touch in
-+                let q = touch.location(in: self)
-+                return CGPoint(x: p.x + q.x, y: p.y + q.y)
++        private func coast() {
++            let t = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
++                MainActor.assumeIsolated {
++                    guard let self else { timer.invalidate(); return }
++                    self.send(self.input.tick(at: ProcessInfo.processInfo.systemUptime))
++                    if !self.input.isGliding { self.disarm(); self.activity?(false) }
++                }
 +            }
-+            let n = CGFloat(max(1, contacts.count))
-+            return CGPoint(x: sum.x / n, y: sum.y / n)
++            timer = t
++            RunLoop.main.add(t, forMode: .common)
 +        }
 +
 +        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-+            guard enabled else { return }
-+            for touch in touches where touch.type == .direct || touch.type == .pencil {
-+                let p = touch.location(in: self)
-+                if contacts.isEmpty {
-+                    maximum = 0
-+                    hasEnded = false
-+                    revealOK = true
-+                    start = touch.timestamp
-+                    activity?(true)
-+                }
-+                contacts.append(touch)
-+                starts[ObjectIdentifier(touch)] = p
-+                maximum = max(maximum, contacts.count)
-+                disarm()
-+                if hasEnded || contacts.count > 2 {
-+                    send(input.suppress())
-+                } else if contacts.count == 1 {
-+                    send(input.begin(p, in: screen, pencil: touch.type == .pencil))
-+                    if input.mode == .waiting { arm() }
-+                } else if screen.contains(p), touch.type != .pencil {
-+                    send(input.second(point))
-+                } else { send(input.suppress()) }
++            guard enabled, !drawing else { return }
++            let now = event?.timestamp ?? ProcessInfo.processInfo.systemUptime
++            let starting = contacts.isEmpty
++            if let pen = touches.first(where: { $0.type == .pencil }) {
++                // Prefer a Pencil to a resting palm. Release any previous mouse drag.
++                stop()
++                contacts = [pen]
++                ended = false
++                activity?(true)
++                send(input.begin(points, in: screen, at: now, pencil: true))
++                return
++            }
++            let fingers = touches.filter { $0.type == .direct }
++            guard !fingers.isEmpty else { return }
++            disarm()
++            contacts.append(contentsOf: fingers)
++            if starting {
++                ended = false
++                activity?(true)
++                send(input.begin(points, in: screen, at: now))
++                armHold()
++            } else if !ended {
++                send(input.addContacts(points, at: now))
 +            }
 +        }
 +
 +        override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-+            guard !contacts.isEmpty && !hasEnded else { return }
-+            for touch in touches {
-+                guard let p = starts[ObjectIdentifier(touch)] else { continue }
-+                let q = touch.location(in: self)
-+                if hypot(q.x - p.x, q.y - p.y) > 18 { revealOK = false }
++            guard enabled, !ended, contacts.contains(where: { touches.contains($0) }) else { return }
++            if drawing, let pen = contacts.first, let samples = event?.coalescedTouches(for: pen), !samples.isEmpty {
++                for sample in samples {
++                    send(input.move([sample.location(in: self)], at: sample.timestamp))
++                }
++            } else {
++                send(input.move(points, at: event?.timestamp ?? ProcessInfo.processInfo.systemUptime))
 +            }
-+            send(input.move(point))
-+            if input.mode != .waiting { disarm() }
++            if input.mode != .waiting && input.mode != .held { disarm() }
 +        }
 +
 +        override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-+            let ending = contacts.filter { touches.contains($0) }
-+            guard !ending.isEmpty else { return }
-+            disarm()
-+            if !hasEnded {
-+                // Final sample can be the only movement on a quick swipe.
-+                send(input.move(point))
-+                send(input.end())
-+                hasEnded = true
++            guard contacts.contains(where: { touches.contains($0) }) else { return }
++            if !ended {
++                // End the entire gesture at first lift. A remaining finger must
++                // never turn into a click or a new scroll at the end of a pinch.
++                disarm()
++                ended = true
++                send(input.end(points, at: event?.timestamp ?? ProcessInfo.processInfo.systemUptime))
++                finish?()
 +            }
 +            contacts.removeAll { touches.contains($0) }
-+            for touch in ending { starts.removeValue(forKey: ObjectIdentifier(touch)) }
 +            if contacts.isEmpty {
-+                activity?(false)
-+                if maximum >= 4, revealOK, (ending.last?.timestamp ?? start) - start < 0.65 {
-+                    NotificationCenter.default.post(name: Trackpad.revealTap, object: nil)
-+                }
++                if input.isGliding { coast() } else { activity?(false) }
 +            }
 +        }
-+        override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) { stop() }
++
++        override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
++            if contacts.contains(where: { touches.contains($0) }) { stop() }
++        }
++
 +        override func willMove(toWindow newWindow: UIWindow?) {
 +            if newWindow == nil { stop() }
 +            super.willMove(toWindow: newWindow)
 +        }
++
 +        func stop() {
 +            disarm()
-+            send(input.cancel())
-+            if !contacts.isEmpty { activity?(false) }
++            let active = !contacts.isEmpty || input.isGliding
++            let lifted = ended
++            ended = true
++            send(input.cancel(at: ProcessInfo.processInfo.systemUptime))
++            if active {
++                if !lifted { finish?() }
++                activity?(false)
++            }
 +            contacts.removeAll()
-+            starts.removeAll()
 +        }
 +    }
 +}
+diff --git a/ios/Henge/Hardware.swift b/ios/Henge/Hardware.swift
+index b0859bc..afeaae4 100644
+--- a/ios/Henge/Hardware.swift
++++ b/ios/Henge/Hardware.swift
+@@ -67,6 +67,7 @@ enum Device {
+ /// which is what the Mac's USB keyboard sends, so every key and modifier goes straight across.
+ enum HardwareKeys {
+     private static var held: Set<UInt8> = []
++    static var hasHeldKeys: Bool { !held.isEmpty }
+     private static var lastKey: CFTimeInterval = 0
+ 
+     /// With the on-screen keyboard's view holding the keyboard, iOS may also offer a hardware key as
 diff --git a/ios/Henge/HengeApp.swift b/ios/Henge/HengeApp.swift
 index 6ba71f1..d3cb1b6 100644
 --- a/ios/Henge/HengeApp.swift
@@ -571,7 +905,7 @@ index 6ba71f1..d3cb1b6 100644
      }
  }
 diff --git a/ios/Henge/Info.plist b/ios/Henge/Info.plist
-index 185421e..1d7e31f 100644
+index 185421e..f8608cf 100644
 --- a/ios/Henge/Info.plist
 +++ b/ios/Henge/Info.plist
 @@ -12,7 +12,7 @@
@@ -583,7 +917,7 @@ index 185421e..1d7e31f 100644
  	<key>CFBundleExecutable</key>
  	<string>$(EXECUTABLE_NAME)</string>
  	<key>CFBundleIdentifier</key>
-@@ -32,7 +32,7 @@
+@@ -32,12 +32,12 @@
  			<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
  			<key>CFBundleURLSchemes</key>
  			<array>
@@ -592,6 +926,12 @@ index 185421e..1d7e31f 100644
  			</array>
  		</dict>
  	</array>
+ 	<key>CFBundleVersion</key>
+-	<string>101</string>
++	<string>102</string>
+ 	<key>LSApplicationQueriesSchemes</key>
+ 	<array>
+ 		<string>stikjit</string>
 diff --git a/ios/Henge/JIT/JITSetup.swift b/ios/Henge/JIT/JITSetup.swift
 index 2818e5d..f5ff6ae 100644
 --- a/ios/Henge/JIT/JITSetup.swift
@@ -645,22 +985,24 @@ index 48f728e..ed44254 100644
  /* Wheel units: dy > 0 up, dx > 0 right. */
  void henge_vm_mouse_scroll(int dx, int dy);
 diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
-index 50b216c..9038e1e 100644
+index 50b216c..317623f 100644
 --- a/ios/Henge/SessionView.swift
 +++ b/ios/Henge/SessionView.swift
-@@ -27,6 +27,11 @@ struct SessionView: View {
+@@ -27,6 +27,13 @@ struct SessionView: View {
      @AppStorage("henge.cursor.sharp") private var sharpCursor = true
      @AppStorage(HardwareMouse.scrollSpeedKey) private var scrollSpeed = 0.3
  
 +    @AppStorage("henge.directTouch") private var directTouch = true
-+    @AppStorage(HardwareMouse.reverseKey) private var flipped = false
++    var touchPrefs = TouchPreferences()
++    @State private var showTouchPalette = false
++    @State private var pendingTouchCommand: TouchCommand?
 +    private final class ContactFlag { var active = false }
 +    @State private var contact = ContactFlag()
 +
      @State private var typing = false
      @State private var zoomed = false
      @State private var showDetails = false
-@@ -84,7 +89,7 @@ struct SessionView: View {
+@@ -84,7 +91,7 @@ struct SessionView: View {
                      }
                      .position(x: layout.screen.midX, y: layout.screen.midY)
                  if state != 2 {
@@ -669,7 +1011,47 @@ index 50b216c..9038e1e 100644
                          .frame(width: layout.touch.width, height: layout.touch.height)
                          .position(x: layout.touch.midX, y: layout.touch.midY)
                      if inputMode == .volumeButtons && volumeMode == .intercept {
-@@ -279,6 +284,26 @@ struct SessionView: View {
+@@ -164,6 +171,17 @@ struct SessionView: View {
+         .statusBarHidden(zoomed || Device.isPad)
+         .persistentSystemOverlays(.hidden)
+         .sheet(isPresented: $showDetails) { details }
++        .sheet(isPresented: $showTouchPalette, onDismiss: {
++            if let command = pendingTouchCommand {
++                pendingTouchCommand = nil
++                runTouchCommand(command)
++            }
++        }) {
++            TouchPalette { command in
++                pendingTouchCommand = command
++                showTouchPalette = false
++            }
++        }
+         .confirmationDialog("Shut down \(mac.name)?", isPresented: $confirmStop, titleVisibility: .visible) {
+             Button("Shut Down", role: .destructive) { finish() }
+         } message: {
+@@ -208,7 +226,20 @@ struct SessionView: View {
+     }
+ 
+     /// When there is something of the app's to point at, iPadOS gets its own pointer back.
+-    private var pointerNeeded: Bool { state == 2 || showDetails || confirmStop || error != nil }
++    private var pointerNeeded: Bool { state == 2 || showDetails || showTouchPalette || confirmStop || error != nil }
++
++    private func runTouchCommand(_ command: TouchCommand) {
++        guard scenePhase == .active, !pointerNeeded, state != 3 else { return }
++        switch command {
++        case .keyboard: typing.toggle()
++        case .controls: controlsHidden = false; showRevealHint = false
++        case .palette:
++            HardwareKeys.releaseAll()
++            StickyKeys.shared.releaseAll()
++            showTouchPalette = true
++        default: TouchBridge.shortcut(command)
++        }
++    }
+ 
+     // MARK: Layout
+ 
+@@ -279,6 +310,33 @@ struct SessionView: View {
          }
      }
  
@@ -678,8 +1060,10 @@ index 50b216c..9038e1e 100644
 +            // In portrait the overlay is the display alone. In landscape it
 +            // includes the bars. Zoom can put the screen origin off-device.
 +            let rect = layout.screen.offsetBy(dx: -layout.touch.minX, dy: -layout.touch.minY)
-+            DirectTouchSurface(screen: rect, enabled: scenePhase == .active && !pointerNeeded,
-+                               flipped: flipped, onActivity: { contact.active = $0 })
++            DirectTouchSurface(screen: rect, enabled: scenePhase == .active && !pointerNeeded && state != 3,
++                               options: touchPrefs.options, onActivity: { contact.active = $0 },
++                               onFinish: { StickyKeys.shared.releaseAll() },
++                               output: { batch in TouchBridge.send(batch, command: runTouchCommand) })
 +        } else {
 +            Trackpad()
 +        }
@@ -690,13 +1074,18 @@ index 50b216c..9038e1e 100644
 +            tool(directTouch ? "hand.tap.fill" : "cursorarrow",
 +                 directTouch ? "Direct touch on. Switch to trackpad" : "Turn on direct touch",
 +                 tint: directTouch ? .cyan : .white) { directTouch.toggle() }
++            if directTouch {
++                tool(touchPrefs.immediate ? "hand.draw.fill" : "square.grid.2x2",
++                     "Mac shortcuts and drag mode",
++                     tint: touchPrefs.immediate ? .orange : .white) { runTouchCommand(.palette) }
++            }
 +        }
 +    }
 +
      // MARK: Upright
  
      @ViewBuilder private func uprightControls(_ layout: Layout) -> some View {
-@@ -286,6 +311,7 @@ struct SessionView: View {
+@@ -286,6 +344,7 @@ struct SessionView: View {
              HStack {
                  tool("eye.slash", "Hide controls") { hideControls() }
                  Spacer()
@@ -704,7 +1093,7 @@ index 50b216c..9038e1e 100644
                  tool("keyboard", "Keyboard") { typing = true }
                  Spacer()
                  pasteTool
-@@ -381,6 +407,7 @@ struct SessionView: View {
+@@ -381,6 +440,7 @@ struct SessionView: View {
          let top = layout.insets.top + (landscape ? 8 : 6)
          let pill = HStack(spacing: 4) {
              tool("eye.slash", "Hide controls", tint: .white) { hideControls() }
@@ -712,7 +1101,27 @@ index 50b216c..9038e1e 100644
              tool("keyboard", "Keyboard", tint: .white) { typing.toggle() }
              pasteTool
              tool(zoomed ? "minus.magnifyingglass" : "plus.magnifyingglass", zoomed ? "Zoom out" : "Zoom in", tint: zoomed ? Desk.accentLight : .white) { zoomed.toggle() }
-@@ -430,7 +457,7 @@ struct SessionView: View {
+@@ -391,7 +451,18 @@ struct SessionView: View {
+         .padding(.horizontal, 8)
+         .frame(height: 50)
+         .deskGlass(in: Capsule())
+-        if controlsHidden {
++        if controlsHidden && Device.isPad && !display.isExternal {
++            // A one-finger escape hatch if iPadOS consumes a four-finger tap.
++            Button {
++                controlsHidden = false
++                showRevealHint = false
++            } label: {
++                Capsule().fill(.white.opacity(0.48)).frame(width: 5, height: 35)
++                    .shadow(radius: 2).frame(width: 30, height: 64).contentShape(Rectangle())
++            }
++            .accessibilityLabel("Show controls")
++            .position(x: layout.touch.width - 15, y: layout.touch.height * 0.64)
++        } else if controlsHidden {
+             EmptyView()
+         } else if let barY = layout.barY {
+             pill.position(x: layout.touch.midX, y: barY)
+@@ -430,7 +501,7 @@ struct SessionView: View {
          var tick = 0
          while !Task.isCancelled {
              var x: Int32 = 0, y: Int32 = 0
@@ -721,44 +1130,357 @@ index 50b216c..9038e1e 100644
                  moveZoom(toward: CGPoint(x: CGFloat(x) / CGFloat(mac.screen.width), y: CGFloat(y) / CGFloat(mac.screen.height)))
              }
              if tick % 60 == 0, let image = MacPreview.capture(width: 224, height: Int(224 / mac.aspect)) { map = UIImage(cgImage: image) }
-@@ -492,6 +519,13 @@ struct SessionView: View {
+@@ -492,6 +563,9 @@ struct SessionView: View {
                      Text("Brightness dims only the Mac's screen.")
                          .font(.footnote).foregroundStyle(.secondary)
                  }
 +                if Device.isPad && !display.isExternal {
-+                    Section("Touch") {
-+                        Toggle("Direct Touch", isOn: $directTouch)
-+                        Text("Tap to click, swipe to scroll, hold then drag to move a window. Tap with two fingers for a right click. Tap with four to restore the toolbar.")
-+                            .font(.footnote).foregroundStyle(.secondary)
-+                    }
++                    TouchSettings()
 +                }
                  Section("Pointer") {
                      Picker("Size", selection: $cursorScale) {
                          Text("1×").tag(1)
 diff --git a/ios/Henge/SettingsView.swift b/ios/Henge/SettingsView.swift
-index d20b911..6aef7d2 100644
+index d20b911..7302f51 100644
 --- a/ios/Henge/SettingsView.swift
 +++ b/ios/Henge/SettingsView.swift
-@@ -6,6 +6,7 @@ struct SettingsView: View {
-     @AppStorage(HardwareMouse.speedKey) private var mouseSpeed = 1.0
-     @AppStorage(HardwareMouse.reverseKey) private var reverseScrolling = false
-     @AppStorage(HardwareMouse.scrollSpeedKey) private var scrollSpeed = 0.3
-+    @AppStorage("henge.directTouch") private var directTouch = true
-     @AppStorage(VolumeClicks.inputModeKey) private var inputMode = VolumeClicks.InputMode.touchscreen
-     @AppStorage(VolumeClicks.modeKey) private var volumeMode = VolumeClicks.Mode.delayHold
-     @AppStorage(VolumeClicks.swapKey) private var swapButtons = false
-@@ -62,6 +63,11 @@ struct SettingsView: View {
+@@ -62,6 +62,7 @@ struct SettingsView: View {
                  }
                  .listRowBackground(Desk.card)
                  if Device.isPad {
-+                    Section("Touch") {
-+                        Toggle("Direct Touch", isOn: $directTouch)
-+                        Text("Tap where you want to click. Swipe to scroll. Hold, then move to drag. Tap with two fingers to right-click. The hand button in a running Mac switches between direct touch and trackpad.")
-+                            .font(.footnote).foregroundStyle(.secondary)
-+                    }
++                    TouchSettings()
                      Section("Mouse and Trackpad") {
                          VStack(alignment: .leading, spacing: 4) {
                              Text("Pointer speed")
+diff --git a/ios/Henge/TouchControls.swift b/ios/Henge/TouchControls.swift
+new file mode 100644
+index 0000000..f0ba5c1
+--- /dev/null
++++ b/ios/Henge/TouchControls.swift
+@@ -0,0 +1,310 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++import SwiftUI
++import UIKit
++
++// Use the preferred language even if the upstream app ships English resources only.
++private func touchText(_ english: String, _ chinese: String) -> String {
++    Locale.preferredLanguages.first?.hasPrefix("zh") == true ? chinese : english
++}
++
++struct TouchPreferences: DynamicProperty {
++    @AppStorage("henge.touch.immediateDrag") var immediate = false
++    @AppStorage("henge.touch.momentum") var momentum = true
++    @AppStorage("henge.touch.edges") var edges = true
++    @AppStorage("henge.touch.editing") var editing = false
++    @AppStorage("henge.touch.speed") var speed = 1.0
++    @AppStorage("henge.touch.holdDelay") var delay = 0.32
++    @AppStorage(HardwareMouse.reverseKey) var reverse = false
++    var options: TouchOptions {
++        TouchOptions(immediateDrag: immediate, momentum: momentum, reverse: reverse,
++                     edges: edges, editing: editing, speed: speed, holdDelay: delay)
++    }
++}
++
++@MainActor enum TouchBridge {
++    static func send(_ batch: [TouchOutput], command: (TouchCommand) -> Void) {
++        for event in batch {
++            switch event {
++            case .tablet(let s): henge_vm_tablet(s.x, s.y, s.buttons, s.wheel, s.pan)
++            case .command(let action): command(action)
++            case .pad(let frame):
++                let phase: Int32 = frame.phase == .down ? 0 : (frame.phase == .move ? 1 : 2)
++                // The separate portrait trackpad uses IDs 1…5.
++                for (i, p) in frame.points.enumerated() {
++                    henge_vm_touch(Int32(i + 6), phase, Int32(p.x), Int32(p.y), frame.timestamp)
++                }
++                if phase == 1 { henge_vm_touch_frame(frame.timestamp) }
++            }
++        }
++    }
++
++    static func shortcut(_ command: TouchCommand) {
++        guard !HardwareKeys.hasHeldKeys else { return }
++        StickyKeys.shared.releaseAll()
++        for usage in command.keys { henge_vm_key_hid(usage, 1) }
++        for usage in command.keys.reversed() { henge_vm_key_hid(usage, 0) }
++    }
++}
++
++private extension TouchCommand {
++    var item: (String, String, String) {
++        switch self {
++        case .keyboard: return ("keyboard", "Keyboard", "键盘")
++        case .controls: return ("eye", "Show controls", "显示工具栏")
++        case .palette: return ("square.grid.2x2", "Shortcuts", "快捷操作")
++        case .search: return ("magnifyingglass", "Spotlight", "聚焦搜索")
++        case .mission: return ("rectangle.3.group", "Mission Control", "调度中心")
++        case .windows: return ("macwindow.on.rectangle", "App windows", "当前窗口")
++        case .previousSpace: return ("arrow.left.to.line", "Left space", "左侧桌面")
++        case .nextSpace: return ("arrow.right.to.line", "Right space", "右侧桌面")
++        case .desktop: return ("desktopcomputer", "Desktop", "显示桌面")
++        case .switchApp: return ("arrow.left.arrow.right", "Switch app", "切换应用")
++        case .fullscreen: return ("arrow.up.left.and.arrow.down.right", "Full screen", "切换全屏")
++        case .minimize: return ("minus.rectangle", "Minimize", "最小化")
++        case .dock: return ("dock.rectangle", "Dock", "程序坞")
++        case .menu: return ("menubar.rectangle", "Menu bar", "菜单栏")
++        case .undo: return ("arrow.uturn.backward", "Undo", "撤销")
++        case .redo: return ("arrow.uturn.forward", "Redo", "重做")
++        case .copy: return ("doc.on.doc", "Copy", "复制")
++        case .paste: return ("doc.on.clipboard", "Paste", "粘贴")
++        case .selectAll: return ("selection.pin.in.out", "Select all", "全选")
++        case .zoomIn: return ("plus.magnifyingglass", "Zoom in", "放大")
++        case .zoomOut: return ("minus.magnifyingglass", "Zoom out", "缩小")
++        case .actualSize: return ("1.magnifyingglass", "Actual size", "原始大小")
++        case .escape: return ("escape", "Esc", "退出操作")
++        case .find: return ("text.magnifyingglass", "Find", "查找")
++        case .save: return ("square.and.arrow.down", "Save", "保存")
++        case .newTab: return ("plus.square.on.square", "New tab", "新标签页")
++        case .back: return ("chevron.backward", "Back", "后退")
++        case .forward: return ("chevron.forward", "Forward", "前进")
++        }
++    }
++    var title: String { touchText(item.1, item.2) }
++}
++
++struct TouchPalette: View {
++    @Environment(\.dismiss) private var dismiss
++    var prefs = TouchPreferences()
++    let action: (TouchCommand) -> Void
++
++    private func grid(_ items: [TouchCommand], tint: Color) -> some View {
++        LazyVGrid(columns: [GridItem(.adaptive(minimum: 98, maximum: 155), spacing: 9)], spacing: 9) {
++            ForEach(items, id: \.self) { item in
++                Button { action(item) } label: {
++                    VStack(spacing: 8) {
++                        Image(systemName: item.item.0).font(.title3).foregroundStyle(tint)
++                        Text(item.title).font(.caption.weight(.medium)).foregroundStyle(.primary)
++                            .lineLimit(1).minimumScaleFactor(0.72)
++                    }
++                    .frame(maxWidth: .infinity, minHeight: 72)
++                    .background(tint.opacity(0.09), in: RoundedRectangle(cornerRadius: 14))
++                    .contentShape(Rectangle())
++                }
++                .buttonStyle(.plain)
++            }
++        }
++    }
++
++    var body: some View {
++        NavigationStack {
++            ScrollView {
++                VStack(alignment: .leading, spacing: 15) {
++                    Picker("One finger", selection: prefs.$immediate) {
++                        Text(touchText("Swipe to scroll", "滑动滚屏")).tag(false)
++                        Text(touchText("Drag immediately", "直接拖动")).tag(true)
++                    }.pickerStyle(.segmented)
++                    Text(prefs.immediate
++                         ? touchText("Move windows, resize and select text directly. Scroll with two fingers.", "单指直接移动窗口、拉边框和选字，双指滚动。")
++                         : touchText("Hold for the ring, then drag. Lift without moving for the shortcut menu.", "按到圆环出现后拖动。原地松手打开右键菜单。"))
++                        .font(.footnote).foregroundStyle(.secondary)
++                    grid([.keyboard, .search, .mission, .windows, .switchApp, .previousSpace, .nextSpace, .desktop, .fullscreen, .minimize, .dock, .menu], tint: .cyan)
++                    Divider()
++                    grid([.back, .forward, .newTab, .find, .zoomOut, .actualSize, .zoomIn, .escape], tint: .mint)
++                    Divider()
++                    grid([.undo, .redo, .selectAll, .copy, .paste, .save], tint: .orange)
++                    Text(touchText("Uses the Mac’s own shortcuts and clipboard. Release hardware keys first.", "使用虚拟 Mac 内的快捷键和剪贴板。请先松开实体键盘按键。"))
++                        .font(.footnote).foregroundStyle(.secondary)
++                }
++                .padding(.horizontal, 20).padding(.vertical, 12)
++            }
++            .navigationTitle(touchText("Mac shortcuts", "Mac 快捷操作"))
++            .navigationBarTitleDisplayMode(.inline)
++            .toolbar { Button(touchText("Done", "完成")) { dismiss() } }
++        }
++    }
++}
++
++struct TouchSettings: View {
++    @AppStorage("henge.directTouch") private var directTouch = true
++    private var prefs = TouchPreferences()
++    @State private var practice = false
++
++    var body: some View {
++        Section("Touch") {
++            Toggle("Direct Touch", isOn: $directTouch)
++            Button {
++                practice = true
++            } label: {
++                Label(touchText("Try Gestures", "手势练习"), systemImage: "hand.draw")
++            }
++            .fullScreenCover(isPresented: $practice) { TouchPractice() }
++            if directTouch {
++                Toggle(touchText("Drag immediately", "单指直接拖动"), isOn: prefs.$immediate)
++                Toggle(touchText("Inertial scrolling", "惯性滚动"), isOn: prefs.$momentum)
++                Toggle(touchText("Mac screen edges", "Mac 屏幕边缘手势"), isOn: prefs.$edges)
++                Toggle(touchText("iPad editing gestures", "iPad 编辑手势"), isOn: prefs.$editing)
++                Text(prefs.editing
++                     ? touchText("Three fingers left or right undo or redo. Pinch to copy, spread to paste inside the Mac.", "三指左右轻扫撤销或重做。三指捏合复制、张开粘贴，使用虚拟 Mac 的剪贴板。")
++                     : touchText("Swipe with three fingers to switch spaces or see windows. Tap with three to toggle the keyboard.", "三指左右切换桌面，上下管理窗口，轻点开关键盘。"))
++                    .font(.footnote).foregroundStyle(.secondary)
++                if !prefs.immediate {
++                    VStack {
++                        LabeledContent(touchText("Hold time", "长按时长"), value: String(format: "%.2f s", prefs.delay))
++                        Slider(value: prefs.$delay, in: 0.2...0.68, step: 0.04)
++                    }
++                    VStack {
++                        LabeledContent(touchText("One-finger scroll", "单指滚动速度"), value: String(format: "%.1f×", prefs.speed))
++                        Slider(value: prefs.$speed, in: 0.4...2, step: 0.1)
++                    }
++                }
++                DisclosureGroup(touchText("Gesture guide", "手势说明")) {
++                    Text(touchText("Tap or double-tap an item. Hold until the ring appears to drag, or lift for a menu. Tap with two fingers for a secondary click. Pencil drags directly.",
++                                   "点按或双击项目。圆环出现后拖动，或原地松开显示菜单。双指轻点也能右击。手写笔直接拖动。"))
++                    Text(touchText("Two fingers scroll, pinch or rotate. Four fingers pinch for Apps or spread for Desktop when the Mac supports it. Tap with four for the toolbar.",
++                                   "双指滚动、缩放或旋转。四指捏合或张开交给 Mac 的触控板处理，可显示应用或桌面。四指轻点找回工具栏。"))
++                    Text(touchText("Pull down inside the Mac’s top center for Spotlight or top right for shortcuts. Swipe inward from the bottom for the Dock or the right for notifications. The host may take edge gestures first.",
++                                   "在 Mac 画面内从顶部中间下拉搜索，右上角下拉打开快捷操作，底边上划唤出程序坞，右侧内划尝试打开通知中心。iPadOS 可能优先响应。"))
++                }.font(.subheadline)
++            }
++            Text(touchText("Henge Touch · Test 2   /   Gestures depend on the app and Mac settings.", "Henge Touch · 测试版 2   /   部分动作取决于应用和 Mac 设置。"))
++                .font(.caption).foregroundStyle(.secondary)
++        }
++        .listRowBackground(Desk.card)
++    }
++}
++
++// A zero-guest practice surface. Keep all input local, including synthetic keys.
++private struct TouchPractice: View {
++    @Environment(\.dismiss) private var dismiss
++    @Environment(\.scenePhase) private var scene
++    private var prefs = TouchPreferences()
++    @State private var status = touchText("Tap anywhere", "轻点任意位置")
++    @State private var cursor = CGPoint(x: 0.5, y: 0.5)
++    @State private var drag = false
++    @State private var lastButton: Int32 = 0
++    @State private var first = [CGPoint]()
++    @State private var previewScale: CGFloat = 1
++    @State private var angle = 0.0
++    @State private var offset = CGSize.zero
++    @State private var taps = 0
++    @State private var scroll = 0
++    @State private var marked = Set<Int>()
++    @State private var lastTap = Date.distantPast
++
++    private let targets = [CGPoint(x: 0.11, y: 0.15), CGPoint(x: 0.89, y: 0.15),
++                           CGPoint(x: 0.11, y: 0.85), CGPoint(x: 0.89, y: 0.85)]
++
++    private func handle(_ events: [TouchOutput], size: CGSize) {
++        for event in events {
++            switch event {
++            case .command(let action):
++                status = action.title
++            case .tablet(let s):
++                let point = CGPoint(x: CGFloat(s.x) / 32767, y: CGFloat(s.y) / 32767)
++                let moved = point != cursor
++                cursor = point
++                if s.wheel != 0 || s.pan != 0 {
++                    scroll += Int(s.wheel)
++                    status = touchText("Scroll", "滚动") + "   \(scroll)   /   \(s.pan)"
++                } else if s.buttons == 2 {
++                    status = touchText("Shortcut menu", "右键菜单")
++                } else if s.buttons == 1 {
++                    if lastButton == 1 && moved {
++                        drag = true
++                        status = touchText("Drag", "拖动")
++                        offset = CGSize(width: (point.x - 0.5) * size.width, height: (point.y - 0.5) * size.height)
++                    }
++                } else if lastButton == 1 {
++                    if drag {
++                        status = touchText("Dropped", "已放下")
++                    } else {
++                        taps += 1
++                        status = Date().timeIntervalSince(lastTap) <= 0.38 && !moved
++                            ? touchText("Double tap", "双击") : touchText("Tap", "轻点") + "   \(taps)"
++                        lastTap = Date()
++                        for (i, t) in targets.enumerated() where hypot((t.x-point.x)*size.width, (t.y-point.y)*size.height) < 36 {
++                            marked.insert(i)
++                        }
++                    }
++                    drag = false
++                }
++                lastButton = s.buttons
++            case .pad(let f):
++                if f.phase == .down { first = f.points; continue }
++                guard f.phase == .move, first.count == f.points.count, first.count >= 2 else { continue }
++                let factor = DirectTouchInput.span(f.points) / max(1, DirectTouchInput.span(first))
++                previewScale = max(0.35, min(factor, 2.25))
++                let a = f.points[0], b = f.points[1], c = first[0], d = first[1]
++                angle = Double(atan2(b.y-a.y, b.x-a.x) - atan2(d.y-c.y, d.x-c.x))
++                angle = atan2(sin(angle), cos(angle))
++                status = String(format: "%d   ·   %.2f×   ·   %.0f°", f.points.count, previewScale, angle * 180 / .pi)
++                if abs(angle) < 0.07 && abs(factor - 1) < 0.06 {
++                    let center = DirectTouchInput.center(f.points), start = DirectTouchInput.center(first)
++                    offset = CGSize(width: (center.x - start.x) * size.width / 8134, height: (center.y - start.y) * size.height / 5206)
++                }
++            }
++        }
++    }
++
++    private func board(_ size: CGSize) -> some View {
++        ZStack {
++            LinearGradient(colors: [Color(red: 0.08, green: 0.15, blue: 0.22), Color(red: 0.03, green: 0.08, blue: 0.14)], startPoint: .topLeading, endPoint: .bottomTrailing)
++            ForEach(0..<targets.count, id: \.self) { i in
++                Image(systemName: marked.contains(i) ? "checkmark.circle.fill" : "scope")
++                    .font(.system(size: 33)).foregroundStyle(marked.contains(i) ? Color.mint : Color.white.opacity(0.5))
++                    .frame(width: 62, height: 62).background(.white.opacity(0.05), in: Circle())
++                    .position(x: size.width * targets[i].x, y: size.height * targets[i].y)
++            }
++            RoundedRectangle(cornerRadius: 23, style: .continuous)
++                .fill(LinearGradient(colors: [.mint, .cyan, .blue], startPoint: .topLeading, endPoint: .bottomTrailing))
++                .overlay(Image(systemName: "paperplane.fill").font(.system(size: 45)).foregroundStyle(.white))
++                .frame(width: 106, height: 106).shadow(color: .black.opacity(0.24), radius: 15, y: 10)
++                .scaleEffect(previewScale).rotationEffect(.radians(angle)).offset(offset)
++            Circle().stroke(.white, lineWidth: 2).frame(width: 19, height: 19)
++                .shadow(color: .black.opacity(0.7), radius: 2)
++                .position(x: cursor.x * size.width, y: cursor.y * size.height)
++            DirectTouchSurface(screen: CGRect(origin: .zero, size: size), enabled: scene == .active,
++                               options: prefs.options, output: { handle($0, size: size) })
++        }
++        .clipShape(RoundedRectangle(cornerRadius: 22))
++    }
++
++    var body: some View {
++        VStack(spacing: 14) {
++            HStack {
++                Text(touchText("Try Gestures", "手势练习")).font(.title2.bold())
++                Spacer()
++                Button(touchText("Reset", "重置")) {
++                    previewScale = 1; angle = 0; offset = .zero
++                    marked.removeAll(); taps = 0; scroll = 0
++                    lastTap = .distantPast
++                    cursor = CGPoint(x: 0.5, y: 0.5)
++                    status = touchText("Tap anywhere", "轻点任意位置")
++                }
++                Button(touchText("Done", "完成")) { dismiss() }.buttonStyle(.borderedProminent)
++            }
++            HStack {
++                Text(status).font(.title3.monospacedDigit().weight(.medium)).lineLimit(1).minimumScaleFactor(0.6)
++                Spacer()
++                Label("\(marked.count) / 4", systemImage: "scope").monospacedDigit().foregroundStyle(.mint)
++            }
++            GeometryReader { geo in board(geo.size) }
++            Text(touchText("Tap each target, hold and drag, then pinch and rotate. This test sends nothing to the Mac.",
++                           "点亮四个角的靶标，长按拖动，再用双指缩放和旋转。练习时不会向 Mac 发送操作。"))
++                .font(.subheadline).foregroundStyle(.secondary)
++        }
++        .padding(22)
++        .background(Color(red: 0.04, green: 0.06, blue: 0.10).ignoresSafeArea())
++        .preferredColorScheme(.dark)
++    }
++}
+diff --git a/ios/HengeJITHelper/Info.plist b/ios/HengeJITHelper/Info.plist
+index 2e8607d..225527f 100644
+--- a/ios/HengeJITHelper/Info.plist
++++ b/ios/HengeJITHelper/Info.plist
+@@ -19,7 +19,7 @@
+ 	<key>CFBundleShortVersionString</key>
+ 	<string>0.3.0</string>
+ 	<key>CFBundleVersion</key>
+-	<string>101</string>
++	<string>102</string>
+ 	<key>NSBonjourServices</key>
+ 	<array>
+ 		<string>_remotepairing._tcp</string>
 diff --git a/ios/project.yml b/ios/project.yml
 index 43c9c60..e3cfa87 100644
 --- a/ios/project.yml
