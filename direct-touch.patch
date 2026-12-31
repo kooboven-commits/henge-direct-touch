@@ -1,0 +1,773 @@
+diff --git a/devices/touch_tablet.h b/devices/touch_tablet.h
+new file mode 100644
+index 0000000..604468e
+--- /dev/null
++++ b/devices/touch_tablet.h
+@@ -0,0 +1,84 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later
++ * Direct touch for Henge. Generic USB HID mouse with absolute X/Y.
++ * Each sample contains its own coordinates AND buttons, so a busy guest
++ * cannot click the old cursor position while waiting for a separate device.
++ */
++#ifndef HENGE_TOUCH_TABLET_H
++#define HENGE_TOUCH_TABLET_H
++
++#include <stdint.h>
++#include <string.h>
++
++enum { HV_ABS_MAX = 32767, HV_ABS_PACKET = 7, HV_ABS_DEPTH = 128 };
++typedef struct {
++    uint8_t current[HV_ABS_PACKET];
++    uint8_t packet[HV_ABS_DEPTH][HV_ABS_PACKET];
++    uint32_t head, tail;
++} HvTablet;
++
++static inline uint16_t hv_tablet_clamp(int v) {
++    return v < 0 ? 0 : v > HV_ABS_MAX ? HV_ABS_MAX : (uint16_t)v;
++}
++
++static inline uint8_t hv_tablet_delta(int v) {
++    return (uint8_t)(v < -127 ? -127 : v > 127 ? 127 : v);
++}
++
++/* Caller holds the xHCI lock. Never coalesce button transitions. If a
++ * paused machine exhausts the entire queue, resync with a release first
++ * rather than replaying stale clicks or losing the end of a drag. */
++static inline void hv_tablet_push(HvTablet *t, int px, int py, int buttons, int wheel, int pan) {
++    const uint16_t x = hv_tablet_clamp(px), y = hv_tablet_clamp(py);
++    const uint8_t sample[HV_ABS_PACKET] = {
++        (uint8_t)(buttons & 7), (uint8_t)x, (uint8_t)(x >> 8),
++        (uint8_t)y, (uint8_t)(y >> 8), hv_tablet_delta(wheel), hv_tablet_delta(pan)
++    };
++    uint32_t count = t->tail - t->head;
++    if (count > 1 && !wheel && !pan) {
++        uint8_t *last = t->packet[(t->tail - 1) % HV_ABS_DEPTH];
++        const uint8_t *prev = t->packet[(t->tail - 2) % HV_ABS_DEPTH];
++        if (last[0] == sample[0] && prev[0] == sample[0] && !last[5] && !last[6]) {
++            --t->tail;
++            --count;
++        }
++    }
++    if (count == HV_ABS_DEPTH) {
++        t->head = t->tail;
++        uint8_t *up = t->packet[t->tail++ % HV_ABS_DEPTH];
++        memcpy(up, t->current, HV_ABS_PACKET);
++        up[0] = 0;
++    }
++    memcpy(t->packet[t->tail++ % HV_ABS_DEPTH], sample, HV_ABS_PACKET);
++    memcpy(t->current, sample, HV_ABS_PACKET);
++    t->current[5] = t->current[6] = 0; /* GET_REPORT must not replay wheel deltas */
++}
++
++static inline const uint8_t *hv_tablet_pop(HvTablet *t) {
++    if (t->head == t->tail) return NULL;
++    return t->packet[t->head++ % HV_ABS_DEPTH];
++}
++
++#ifdef HV_TABLET_DESCRIPTORS
++/* Generic Desktop / Mouse / Pointer, three buttons, two absolute
++ * 15-bit axes in 16-bit words, signed vertical wheel and AC Pan. */
++static const uint8_t tablet_report_desc[] = {
++    0x05,0x01, 0x09,0x02, 0xa1,0x01, 0x09,0x01, 0xa1,0x00,
++    0x05,0x09, 0x19,0x01, 0x29,0x03, 0x15,0, 0x25,1,
++    0x75,1, 0x95,3, 0x81,2, 0x75,5, 0x95,1, 0x81,1,
++    0x05,0x01, 0x09,0x30, 0x09,0x31, 0x15,0, 0x26,0xff,0x7f,
++    0x75,16, 0x95,2, 0x81,2,
++    0x09,0x38, 0x15,0x81, 0x25,0x7f, 0x75,8, 0x95,1, 0x81,6,
++    0x05,0x0c, 0x0a,0x38,0x02, 0x81,6, 0xc0,0xc0
++};
++static const uint8_t tablet_device_desc[18] = {
++    18,1,0,2,0,0,0,64, 0x09,0x12,0x01,0, 0,1,1,2,3,1
++};
++static const uint8_t tablet_config_desc[34] = {
++    9,2,34,0,1,1,0,0x80,25,
++    9,4,0,0,1,3,0,0,0,
++    9,0x21,0x11,1,0,1,0x22,sizeof tablet_report_desc,0,
++    7,5,0x81,3,HV_ABS_PACKET,0,4
++};
++static const char *const tablet_strings[] = {NULL, "Henge", "Direct Touch", "HT01"};
++#endif
++#endif
+diff --git a/devices/xhci.c b/devices/xhci.c
+index c355628..96b4a14 100644
+--- a/devices/xhci.c
++++ b/devices/xhci.c
+@@ -1,3 +1,4 @@
++#define HV_TABLET_DESCRIPTORS
+ #include "xhci.h"
+ 
+ #include <stdio.h>
+@@ -136,6 +137,7 @@ struct HvXhciDev {
+ static const struct HvXhciDev devs[HV_XHCI_DEVICES] = {
+     {kbd_strings, kbd_device_desc, kbd_config_desc, kbd_report_desc, sizeof kbd_report_desc},
+     {tp_strings, tp_device_desc, tp_config_desc, tp_report_desc, sizeof tp_report_desc},
++    {tablet_strings, tablet_device_desc, tablet_config_desc, tablet_report_desc, sizeof tablet_report_desc},
+ };
+ 
+ static int xlog(void) {
+@@ -373,6 +375,14 @@ static int control(HvXhci *x, int slot, const uint8_t setup[8], uint8_t *out, in
+         src = tmp, len = 1;
+     } else if (type == 0xa1 && req == 1) { /* GET_REPORT: wValue is (type << 8) | report ID */
+         if (x->slots[slot].dev == 0) src = x->state, len = 8;
++        else if (x->slots[slot].dev == 2) {
++            if (value != 0x0100) return -1;
++            pthread_mutex_lock(&x->mu);
++            memcpy(tmp, x->tablet.current, HV_ABS_PACKET);
++            pthread_mutex_unlock(&x->mu);
++            src = tmp;
++            len = HV_ABS_PACKET;
++        }
+         else {
+             int rtype = value >> 8, rid = value & 0xff;
+             if (rtype == 3) { /* feature: the sensor-configuration registers */
+@@ -507,6 +517,18 @@ static void run_ep_in(HvXhci *x, int slot) {
+             x->delivered++;
+             transfer_event(x, at, n < want ? CC_SHORT_PACKET : CC_SUCCESS, want - n, slot, dci);
+         }
++    } else if (s->dev == 2) {
++        HvTablet *t = &x->tablet;
++        while (t->head != t->tail && ring_peek(x, r, trb, &at)) {
++            int type = (trb[3] >> 10) & 0x3f;
++            ring_advance(r);
++            if (type != TRB_NORMAL) continue;
++            uint64_t buf = (uint64_t)trb[1] << 32 | trb[0];
++            uint32_t want = trb[2] & 0x1ffff;
++            uint32_t n = want < HV_ABS_PACKET ? want : HV_ABS_PACKET;
++            wr(x, buf, hv_tablet_pop(t), n);
++            transfer_event(x, at, n < want ? CC_SHORT_PACKET : CC_SUCCESS, want - n, slot, dci);
++        }
+     } else {
+         while (x->tp_rhead != x->tp_rtail && ring_peek(x, r, trb, &at)) {
+             int type = (trb[3] >> 10) & 0x3f;
+@@ -701,10 +723,10 @@ static void run_commands(HvXhci *x) {
+ /* ---- ports ---- */
+ 
+ /* Port 1 is the full-speed keyboard; port 2 is the high-speed trackpad, as the real
+-   Magic Trackpad 2 is. */
++   Magic Trackpad 2 is. Port 3 is the full-speed absolute pointing device. */
+ static void port_connect(HvXhci *x) {
+     for (int p = 0; p < HV_XHCI_PORTS; p++) {
+-        x->portsc[p] = PORT_PP | PORT_CCS | PORT_CSC | (uint32_t)(p ? SPEED_HIGH : SPEED_FULL) << PORT_SPEED_SHIFT | 7u << PORT_PLS_SHIFT;
++        x->portsc[p] = PORT_PP | PORT_CCS | PORT_CSC | (uint32_t)(p == 1 ? SPEED_HIGH : SPEED_FULL) << PORT_SPEED_SHIFT | 7u << PORT_PLS_SHIFT;
+         port_event(x, p);
+     }
+ }
+@@ -747,6 +769,9 @@ static void reset(HvXhci *x) {
+     memset(x->slot_used, 0, sizeof x->slot_used);
+     memset(x->slots, 0, sizeof x->slots);
+     for (int s = 1; s <= HV_XHCI_SLOTS; s++) x->slots[s].dev = -1;
++    pthread_mutex_lock(&x->mu);
++    memset(&x->tablet, 0, sizeof x->tablet);
++    pthread_mutex_unlock(&x->mu);
+     memset(x->reports, 0, sizeof x->reports);
+     x->rhead = x->rtail = 0;
+     memset(x->state, 0, sizeof x->state);
+@@ -761,7 +786,7 @@ static void reset(HvXhci *x) {
+     x->tp_multi_logs = 0;
+     x->tp_f1_len = 0;
+     for (int p = 0; p < HV_XHCI_PORTS; p++)
+-        x->portsc[p] = PORT_PP | PORT_CCS | PORT_CSC | (uint32_t)(p ? SPEED_HIGH : SPEED_FULL) << PORT_SPEED_SHIFT | 7u << PORT_PLS_SHIFT;
++        x->portsc[p] = PORT_PP | PORT_CCS | PORT_CSC | (uint32_t)(p == 1 ? SPEED_HIGH : SPEED_FULL) << PORT_SPEED_SHIFT | 7u << PORT_PLS_SHIFT;
+     update_irq(x);
+ }
+ 
+@@ -789,7 +814,7 @@ static uint64_t bar_read(HvPciDev *d, int bar, uint64_t off, unsigned size) {
+         if (size == 8 && i + 1 < 8) v |= (uint64_t)cap[i + 1] << 32;
+         v >>= 8 * (off & 3);
+     } else if (off >= XECP && off < XECP + 16) { /* Supported Protocol: USB 2.0 on every port */
+-        static const uint32_t ext[4] = {2u | 0x0200u << 16, 0x20425355, 1u | ((1u << HV_XHCI_PORTS) - 1u) << 8, 0};
++        static const uint32_t ext[4] = {2u | 0x0200u << 16, 0x20425355, 1u | (uint32_t)HV_XHCI_PORTS << 8, 0};
+         uint32_t i = (uint32_t)(off - XECP) / 4;
+         v = ext[i];
+         if (size == 8 && i + 1 < 4) v |= (uint64_t)ext[i + 1] << 32;
+@@ -1112,6 +1137,14 @@ void hv_xhci_touch_button(HvXhci *x, int down) {
+     hv_machine_wake(x->m);
+ }
+ 
++void hv_xhci_tablet(HvXhci *x, int px, int py, int buttons, int wheel, int pan) {
++    if (!x) return;
++    pthread_mutex_lock(&x->mu);
++    hv_tablet_push(&x->tablet, px, py, buttons, wheel, pan);
++    pthread_mutex_unlock(&x->mu);
++    hv_machine_wake(x->m);
++}
++
+ void hv_xhci_poll(HvXhci *x) {
+     if (!x) return;
+     for (int slot = 1; slot <= HV_XHCI_SLOTS; slot++)
+diff --git a/devices/xhci.h b/devices/xhci.h
+index cf4acc4..1dbb789 100644
+--- a/devices/xhci.h
++++ b/devices/xhci.h
+@@ -4,17 +4,18 @@
+ #include <pthread.h>
+ 
+ #include "pcie.h"
++#include "touch_tablet.h"
+ 
+ /* An xHCI USB host controller (xHCI 1.0, one interrupter, 32-byte contexts,
+-   INTx) with two USB HID devices: a boot keyboard on port 1 and a Magic
+-   Trackpad 2 on port 2: what Virtualization.framework gives a macOS guest as
++   INTx) with three USB HID devices: a boot keyboard on port 1, a Magic
++   Trackpad 2 on port 2 and an absolute pointer on port 3. The first two give the guest what Virtualization.framework gives a macOS guest as
+    its "Virtual USB Keyboard", plus Apple's multitouch pad, so the guest's
+    own gesture engine sees a real trackpad. Changes come from the host UI on
+    any thread (hv_xhci_key, hv_xhci_touch); the CPU thread delivers them
+    (hv_xhci_poll). */
+ #define HV_XHCI_SLOTS 8
+-#define HV_XHCI_PORTS 2
+-#define HV_XHCI_DEVICES 2
++#define HV_XHCI_PORTS 3
++#define HV_XHCI_DEVICES 3
+ #define HV_XHCI_INTRS 4
+ #define HV_XHCI_EPS 32 /* device context index 1..31 */
+ #define HV_XHCI_REPORTS 256
+@@ -52,13 +53,14 @@ typedef struct HvXhci {
+     /* device slots: -1 until the device on the slot's port is addressed */
+     int slot_used[HV_XHCI_SLOTS + 1];
+     struct HvXhciSlot {
+-        int dev;         /* 0 keyboard, 1 trackpad, -1 none */
++        int dev;         /* 0 keyboard, 1 trackpad, 2 absolute pointer, -1 none */
+         int configured;
+         HvXhciRing ep[HV_XHCI_EPS];
+         int ep_running[HV_XHCI_EPS];
+     } slots[HV_XHCI_SLOTS + 1];
+     /* keyboard reports waiting for an IN transfer (8 bytes each) */
+     pthread_mutex_t mu;
++    HvTablet tablet;
+     uint8_t reports[HV_XHCI_REPORTS][8];
+     uint32_t rhead, rtail;
+     uint8_t state[8];      /* modifiers, reserved, six keys: the current report */
+@@ -104,5 +106,6 @@ void hv_xhci_touch_frame(HvXhci *x, uint32_t ts_ms);
+ void hv_xhci_touch_button(HvXhci *x, int down);
+ /* CPU thread: hand waiting reports to the guest. */
+ void hv_xhci_poll(HvXhci *x);
++void hv_xhci_tablet(HvXhci *x, int px, int py, int buttons, int wheel, int pan);
+ 
+ #endif
+diff --git a/host/vm.c b/host/vm.c
+index dd94e7d..65c3cdc 100644
+--- a/host/vm.c
++++ b/host/vm.c
+@@ -503,6 +503,10 @@ static void move_now(void *ctx) {
+     hv_virtio_input_send(board.mouse, HV_EV_SYN, 0, 0);
+ }
+ 
++void hv_vm_tablet(int x, int y, int buttons, int wheel, int pan) {
++    if (!atomic_load(&input_stopping)) hv_xhci_tablet(board.usb, x, y, buttons, wheel, pan);
++}
++
+ void hv_vm_mouse_move(int dx, int dy) {
+     int64_t packed = (int64_t)((uint64_t)(uint32_t)dx << 32 | (uint32_t)dy);
+     dispatch_async_f(pointer_queue(), (void *)(intptr_t)packed, move_now);
+diff --git a/host/vm.h b/host/vm.h
+index 934ce9c..58fc11c 100644
+--- a/host/vm.h
++++ b/host/vm.h
+@@ -73,6 +73,8 @@ const char *hv_vm_reason_name(int reason);
+ void hv_vm_key(uint16_t code, int down);
+ void hv_vm_key_hid(uint8_t usage, int down); /* HID keyboard usage, which is what iOS reports for a hardware keyboard */
+ void hv_vm_mouse_move(int dx, int dy);
++/* Absolute USB HID, axes 0..32767 and signed relative wheel/pan. */
++void hv_vm_tablet(int x, int y, int buttons, int wheel, int pan);
+ void hv_vm_mouse_button(int button, int down); /* 0 left, 1 right, 2 middle */
+ void hv_vm_mouse_wheel(int dy);
+ void hv_vm_mouse_hwheel(int dx);
+diff --git a/ios/Henge/DirectTouchInput.swift b/ios/Henge/DirectTouchInput.swift
+new file mode 100644
+index 0000000..950b811
+--- /dev/null
++++ b/ios/Henge/DirectTouchInput.swift
+@@ -0,0 +1,121 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Pure input state. Coordinates are in the local touch overlay, not UIScreen.
++import Foundation
++
++struct TabletSample: Equatable {
++    var x: Int32
++    var y: Int32
++    var buttons: Int32 = 0
++    var wheel: Int32 = 0
++    var pan: Int32 = 0
++
++    func pressing(_ mask: Int32) -> Self {
++        var result = self
++        result.buttons = mask
++        return result
++    }
++}
++
++struct DirectTouchInput {
++    enum Mode { case idle, waiting, dragging, scrolling, suppressed }
++    static let holdDelay: TimeInterval = 0.34
++    private(set) var mode: Mode = .idle
++    private var rect: CGRect = .zero
++    private var origin: CGPoint = .zero
++    private var previous: CGPoint = .zero
++    private var travel: CGPoint = .zero
++    private var target = TabletSample(x: 0, y: 0)
++    private var pen = false
++    private var pair = false
++    var flipScroll = false
++
++    static func sample(_ p: CGPoint, in r: CGRect) -> TabletSample? {
++        guard r.width > 0, r.height > 0, p.x.isFinite, p.y.isFinite else { return nil }
++        func axis(_ v: CGFloat) -> Int32 {
++            Int32((min(1, max(0, v)) * 32767).rounded())
++        }
++        return TabletSample(x: axis((p.x - r.minX) / r.width),
++                            y: axis((p.y - r.minY) / r.height))
++    }
++
++    mutating func begin(_ p: CGPoint, in r: CGRect, pencil: Bool) -> [TabletSample] {
++        let release = cancel()
++        guard r.contains(p), let s = Self.sample(p, in: r) else {
++            mode = .suppressed
++            return release
++        }
++        target = s
++        origin = p
++        previous = p
++        rect = r
++        pen = pencil
++        pair = false
++        travel = .zero
++        mode = .waiting
++        return release + [s]
++    }
++
++    mutating func second(_ midpoint: CGPoint) -> [TabletSample] {
++        guard !pen, !pair, mode == .waiting, rect.contains(midpoint),
++              let s = Self.sample(midpoint, in: rect) else { return suppress() }
++        pair = true
++        previous = midpoint
++        origin = midpoint
++        target = s
++        return [s]
++    }
++
++    mutating func hold() -> [TabletSample] {
++        guard mode == .waiting, !pair else { return [] }
++        mode = .dragging
++        return [target.pressing(1)]
++    }
++
++    mutating func move(_ p: CGPoint) -> [TabletSample] {
++        guard mode != .idle, mode != .suppressed, let s = Self.sample(p, in: rect) else { return [] }
++        var out = [TabletSample]()
++        if mode == .waiting {
++            let d = hypot(p.x - origin.x, p.y - origin.y)
++            if d < (pen ? 2 : 7) { return [] }
++            if pen { out = hold() } else { mode = .scrolling }
++        }
++        if mode == .dragging {
++            target = s
++            return out + [s.pressing(1)]
++        }
++        // Keep the scroll target under the initial touch, even over nested views.
++        // Quantise sub-step motion without dropping slow movements.
++        travel.x += p.x - previous.x
++        travel.y += p.y - previous.y
++        previous = p
++        let step: CGFloat = 14
++        let pan = min(8, max(-8, (travel.x / step).rounded(.towardZero)))
++        let wheel = min(8, max(-8, (travel.y / step).rounded(.towardZero)))
++        guard wheel != 0 || pan != 0 else { return [] }
++        travel.x.formTruncatingRemainder(dividingBy: step)
++        travel.y.formTruncatingRemainder(dividingBy: step)
++        var scroll = target
++        scroll.wheel = Int32(flipScroll ? wheel : -wheel)
++        scroll.pan = Int32(flipScroll ? -pan : pan)
++        return [scroll]
++    }
++
++    mutating func end() -> [TabletSample] {
++        if mode == .waiting {
++            mode = .idle
++            return [target.pressing(pair ? 2 : 1), target]
++        }
++        return cancel()
++    }
++
++    mutating func cancel() -> [TabletSample] {
++        defer { mode = .idle }
++        return mode == .dragging ? [target] : []
++    }
++
++    mutating func suppress() -> [TabletSample] {
++        let release = cancel()
++        mode = .suppressed
++        return release
++    }
++}
+diff --git a/ios/Henge/DirectTouchSurface.swift b/ios/Henge/DirectTouchSurface.swift
+new file mode 100644
+index 0000000..7825a34
+--- /dev/null
++++ b/ios/Henge/DirectTouchSurface.swift
+@@ -0,0 +1,150 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++import SwiftUI
++import UIKit
++
++/// Separate from Trackpad so switching modes never converts a live contact
++/// into the other device's input. Pointer hardware still uses HardwareMouse.
++struct DirectTouchSurface: UIViewRepresentable {
++    let screen: CGRect
++    let enabled: Bool
++    let flipped: Bool
++    let onActivity: (Bool) -> Void
++
++    func makeUIView(context: Context) -> Surface { Surface() }
++    func updateUIView(_ view: Surface, context: Context) {
++        view.activity = onActivity
++        view.update(screen: screen, enabled: enabled, flipped: flipped)
++    }
++    static func dismantleUIView(_ view: Surface, coordinator: ()) { view.stop() }
++
++    final class Surface: UIView, UIPointerInteractionDelegate {
++        var activity: ((Bool) -> Void)?
++        private var screen: CGRect = .zero
++        private var input = DirectTouchInput()
++        private var contacts = [UITouch]()
++        private var enabled = true
++        private var timer: Timer?
++        private var maximum = 0
++        private var start: TimeInterval = 0
++        private var hasEnded = false
++        private var revealOK = true
++        private var starts = [ObjectIdentifier: CGPoint]()
++
++        override init(frame: CGRect) {
++            super.init(frame: frame)
++            isMultipleTouchEnabled = true
++            addInteraction(UIPointerInteraction(delegate: self))
++        }
++
++        required init?(coder: NSCoder) { fatalError("init(coder:) unavailable") }
++        func pointerInteraction(_ interaction: UIPointerInteraction, styleFor region: UIPointerRegion) -> UIPointerStyle? {
++            .hidden()
++        }
++
++        func update(screen: CGRect, enabled: Bool, flipped: Bool) {
++            if !enabled || self.screen.size != screen.size { stop() }
++            self.screen = screen
++            self.enabled = enabled
++            input.flipScroll = flipped
++        }
++
++        private func send(_ samples: [TabletSample]) {
++            for s in samples { henge_vm_tablet(s.x, s.y, s.buttons, s.wheel, s.pan) }
++        }
++        private func disarm() {
++            timer?.invalidate()
++            timer = nil
++        }
++        private func arm() {
++            disarm()
++            let t = Timer(timeInterval: DirectTouchInput.holdDelay, repeats: false) { [weak self] _ in
++                MainActor.assumeIsolated {
++                    guard let self, self.enabled, self.contacts.count == 1, !self.hasEnded else { return }
++                    let press = self.input.hold()
++                    self.send(press)
++                    if !press.isEmpty { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
++                }
++            }
++            timer = t
++            RunLoop.main.add(t, forMode: .common)
++        }
++
++        private var point: CGPoint {
++            let sum = contacts.reduce(CGPoint.zero) { p, touch in
++                let q = touch.location(in: self)
++                return CGPoint(x: p.x + q.x, y: p.y + q.y)
++            }
++            let n = CGFloat(max(1, contacts.count))
++            return CGPoint(x: sum.x / n, y: sum.y / n)
++        }
++
++        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
++            guard enabled else { return }
++            for touch in touches where touch.type == .direct || touch.type == .pencil {
++                let p = touch.location(in: self)
++                if contacts.isEmpty {
++                    maximum = 0
++                    hasEnded = false
++                    revealOK = true
++                    start = touch.timestamp
++                    activity?(true)
++                }
++                contacts.append(touch)
++                starts[ObjectIdentifier(touch)] = p
++                maximum = max(maximum, contacts.count)
++                disarm()
++                if hasEnded || contacts.count > 2 {
++                    send(input.suppress())
++                } else if contacts.count == 1 {
++                    send(input.begin(p, in: screen, pencil: touch.type == .pencil))
++                    if input.mode == .waiting { arm() }
++                } else if screen.contains(p), touch.type != .pencil {
++                    send(input.second(point))
++                } else { send(input.suppress()) }
++            }
++        }
++
++        override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
++            guard !contacts.isEmpty && !hasEnded else { return }
++            for touch in touches {
++                guard let p = starts[ObjectIdentifier(touch)] else { continue }
++                let q = touch.location(in: self)
++                if hypot(q.x - p.x, q.y - p.y) > 18 { revealOK = false }
++            }
++            send(input.move(point))
++            if input.mode != .waiting { disarm() }
++        }
++
++        override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
++            let ending = contacts.filter { touches.contains($0) }
++            guard !ending.isEmpty else { return }
++            disarm()
++            if !hasEnded {
++                // Final sample can be the only movement on a quick swipe.
++                send(input.move(point))
++                send(input.end())
++                hasEnded = true
++            }
++            contacts.removeAll { touches.contains($0) }
++            for touch in ending { starts.removeValue(forKey: ObjectIdentifier(touch)) }
++            if contacts.isEmpty {
++                activity?(false)
++                if maximum >= 4, revealOK, (ending.last?.timestamp ?? start) - start < 0.65 {
++                    NotificationCenter.default.post(name: Trackpad.revealTap, object: nil)
++                }
++            }
++        }
++        override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) { stop() }
++        override func willMove(toWindow newWindow: UIWindow?) {
++            if newWindow == nil { stop() }
++            super.willMove(toWindow: newWindow)
++        }
++        func stop() {
++            disarm()
++            send(input.cancel())
++            if !contacts.isEmpty { activity?(false) }
++            contacts.removeAll()
++            starts.removeAll()
++        }
++    }
++}
+diff --git a/ios/Henge/HengeApp.swift b/ios/Henge/HengeApp.swift
+index 6ba71f1..d3cb1b6 100644
+--- a/ios/Henge/HengeApp.swift
++++ b/ios/Henge/HengeApp.swift
+@@ -30,7 +30,7 @@ struct HengeApp: App {
+     var body: some Scene {
+         WindowGroup {
+             RootView()
+-                .onOpenURL { url in HengeLog.log("app", "opened with \(url.absoluteString)") } // henge:// back from LocalDevVPN
++                .onOpenURL { url in HengeLog.log("app", "opened with \(url.absoluteString)") } // hengetouchlab:// back from LocalDevVPN
+         }
+     }
+ }
+diff --git a/ios/Henge/Info.plist b/ios/Henge/Info.plist
+index 185421e..1d7e31f 100644
+--- a/ios/Henge/Info.plist
++++ b/ios/Henge/Info.plist
+@@ -12,7 +12,7 @@
+ 	<key>CFBundleDevelopmentRegion</key>
+ 	<string>$(DEVELOPMENT_LANGUAGE)</string>
+ 	<key>CFBundleDisplayName</key>
+-	<string>Henge</string>
++	<string>Henge Touch</string>
+ 	<key>CFBundleExecutable</key>
+ 	<string>$(EXECUTABLE_NAME)</string>
+ 	<key>CFBundleIdentifier</key>
+@@ -32,7 +32,7 @@
+ 			<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+ 			<key>CFBundleURLSchemes</key>
+ 			<array>
+-				<string>henge</string>
++				<string>hengetouchlab</string>
+ 			</array>
+ 		</dict>
+ 	</array>
+diff --git a/ios/Henge/JIT/JITSetup.swift b/ios/Henge/JIT/JITSetup.swift
+index 2818e5d..f5ff6ae 100644
+--- a/ios/Henge/JIT/JITSetup.swift
++++ b/ios/Henge/JIT/JITSetup.swift
+@@ -186,7 +186,7 @@ final class JITCoordinator: ObservableObject {
+             return
+         }
+         // The helper reaches this device through LocalDevVPN. When it is not connected, connect it first: LocalDevVPN
+-        // connects and comes back (henge://), and the return to the foreground goes on above.
++        // connects and comes back (hengetouchlab://), and the return to the foreground goes on above.
+         if LocalDevVPN.isInstalled, !LocalDevVPN.isConnected {
+             log("JIT at launch: LocalDevVPN is not connected; opening it to connect")
+             awaitingVPN = true
+@@ -499,7 +499,7 @@ final class JITCoordinator: ObservableObject {
+ enum LocalDevVPN {
+     static let appStore = URL(string: "https://apps.apple.com/us/app/localdevvpn/id6755608044")!
+     /// `enable` connects the VPN; `scheme` has LocalDevVPN return to Henge afterwards.
+-    static let connect = URL(string: "localdevvpn://enable?scheme=henge")!
++    static let connect = URL(string: "localdevvpn://enable?scheme=hengetouchlab")!
+ 
+     static var isInstalled: Bool { UIApplication.shared.canOpenURL(URL(string: "localdevvpn://")!) }
+ 
+diff --git a/ios/Henge/Native/henge-vm.c b/ios/Henge/Native/henge-vm.c
+index 6338e78..b2f5538 100644
+--- a/ios/Henge/Native/henge-vm.c
++++ b/ios/Henge/Native/henge-vm.c
+@@ -275,6 +275,12 @@ void henge_vm_key_hid(uint8_t usage, int down) {
+     hv_vm_key_hid(usage, down);
+     pthread_rwlock_unlock(&api_lock);
+ }
++void henge_vm_tablet(int x, int y, int buttons, int wheel, int pan) {
++    if (!lock_running()) return;
++    hv_vm_tablet(x, y, buttons, wheel, pan);
++    pthread_rwlock_unlock(&api_lock);
++}
++
+ void henge_vm_mouse_move(int dx, int dy) {
+     if (!lock_running()) return;
+     hv_vm_mouse_move(dx, dy);
+diff --git a/ios/Henge/Native/henge-vm.h b/ios/Henge/Native/henge-vm.h
+index 48f728e..ed44254 100644
+--- a/ios/Henge/Native/henge-vm.h
++++ b/ios/Henge/Native/henge-vm.h
+@@ -67,6 +67,8 @@ void henge_vm_set_display_mm(uint32_t width_mm, uint32_t height_mm);
+ void henge_vm_key(uint16_t code, int down);
+ void henge_vm_key_hid(uint8_t usage, int down); /* a hardware keyboard: iOS gives each key's HID usage */
+ void henge_vm_mouse_move(int dx, int dy);
++/* Absolute USB HID, axes 0..32767 and signed relative wheel/pan. */
++void henge_vm_tablet(int x, int y, int buttons, int wheel, int pan);
+ void henge_vm_mouse_button(int button, int down);
+ /* Wheel units: dy > 0 up, dx > 0 right. */
+ void henge_vm_mouse_scroll(int dx, int dy);
+diff --git a/ios/Henge/SessionView.swift b/ios/Henge/SessionView.swift
+index 50b216c..9038e1e 100644
+--- a/ios/Henge/SessionView.swift
++++ b/ios/Henge/SessionView.swift
+@@ -27,6 +27,11 @@ struct SessionView: View {
+     @AppStorage("henge.cursor.sharp") private var sharpCursor = true
+     @AppStorage(HardwareMouse.scrollSpeedKey) private var scrollSpeed = 0.3
+ 
++    @AppStorage("henge.directTouch") private var directTouch = true
++    @AppStorage(HardwareMouse.reverseKey) private var flipped = false
++    private final class ContactFlag { var active = false }
++    @State private var contact = ContactFlag()
++
+     @State private var typing = false
+     @State private var zoomed = false
+     @State private var showDetails = false
+@@ -84,7 +89,7 @@ struct SessionView: View {
+                     }
+                     .position(x: layout.screen.midX, y: layout.screen.midY)
+                 if state != 2 {
+-                    Trackpad()
++                    inputSurface(layout)
+                         .frame(width: layout.touch.width, height: layout.touch.height)
+                         .position(x: layout.touch.midX, y: layout.touch.midY)
+                     if inputMode == .volumeButtons && volumeMode == .intercept {
+@@ -279,6 +284,26 @@ struct SessionView: View {
+         }
+     }
+ 
++    @ViewBuilder private func inputSurface(_ layout: Layout) -> some View {
++        if Device.isPad && directTouch && !display.isExternal {
++            // In portrait the overlay is the display alone. In landscape it
++            // includes the bars. Zoom can put the screen origin off-device.
++            let rect = layout.screen.offsetBy(dx: -layout.touch.minX, dy: -layout.touch.minY)
++            DirectTouchSurface(screen: rect, enabled: scenePhase == .active && !pointerNeeded,
++                               flipped: flipped, onActivity: { contact.active = $0 })
++        } else {
++            Trackpad()
++        }
++    }
++
++    @ViewBuilder private var inputToggle: some View {
++        if Device.isPad && !display.isExternal {
++            tool(directTouch ? "hand.tap.fill" : "cursorarrow",
++                 directTouch ? "Direct touch on. Switch to trackpad" : "Turn on direct touch",
++                 tint: directTouch ? .cyan : .white) { directTouch.toggle() }
++        }
++    }
++
+     // MARK: Upright
+ 
+     @ViewBuilder private func uprightControls(_ layout: Layout) -> some View {
+@@ -286,6 +311,7 @@ struct SessionView: View {
+             HStack {
+                 tool("eye.slash", "Hide controls") { hideControls() }
+                 Spacer()
++                inputToggle
+                 tool("keyboard", "Keyboard") { typing = true }
+                 Spacer()
+                 pasteTool
+@@ -381,6 +407,7 @@ struct SessionView: View {
+         let top = layout.insets.top + (landscape ? 8 : 6)
+         let pill = HStack(spacing: 4) {
+             tool("eye.slash", "Hide controls", tint: .white) { hideControls() }
++            inputToggle
+             tool("keyboard", "Keyboard", tint: .white) { typing.toggle() }
+             pasteTool
+             tool(zoomed ? "minus.magnifyingglass" : "plus.magnifyingglass", zoomed ? "Zoom out" : "Zoom in", tint: zoomed ? Desk.accentLight : .white) { zoomed.toggle() }
+@@ -430,7 +457,7 @@ struct SessionView: View {
+         var tick = 0
+         while !Task.isCancelled {
+             var x: Int32 = 0, y: Int32 = 0
+-            if henge_vm_pointer(&x, &y) == 0 {
++            if !contact.active && henge_vm_pointer(&x, &y) == 0 {
+                 moveZoom(toward: CGPoint(x: CGFloat(x) / CGFloat(mac.screen.width), y: CGFloat(y) / CGFloat(mac.screen.height)))
+             }
+             if tick % 60 == 0, let image = MacPreview.capture(width: 224, height: Int(224 / mac.aspect)) { map = UIImage(cgImage: image) }
+@@ -492,6 +519,13 @@ struct SessionView: View {
+                     Text("Brightness dims only the Mac's screen.")
+                         .font(.footnote).foregroundStyle(.secondary)
+                 }
++                if Device.isPad && !display.isExternal {
++                    Section("Touch") {
++                        Toggle("Direct Touch", isOn: $directTouch)
++                        Text("Tap to click, swipe to scroll, hold then drag to move a window. Tap with two fingers for a right click. Tap with four to restore the toolbar.")
++                            .font(.footnote).foregroundStyle(.secondary)
++                    }
++                }
+                 Section("Pointer") {
+                     Picker("Size", selection: $cursorScale) {
+                         Text("1×").tag(1)
+diff --git a/ios/Henge/SettingsView.swift b/ios/Henge/SettingsView.swift
+index d20b911..6aef7d2 100644
+--- a/ios/Henge/SettingsView.swift
++++ b/ios/Henge/SettingsView.swift
+@@ -6,6 +6,7 @@ struct SettingsView: View {
+     @AppStorage(HardwareMouse.speedKey) private var mouseSpeed = 1.0
+     @AppStorage(HardwareMouse.reverseKey) private var reverseScrolling = false
+     @AppStorage(HardwareMouse.scrollSpeedKey) private var scrollSpeed = 0.3
++    @AppStorage("henge.directTouch") private var directTouch = true
+     @AppStorage(VolumeClicks.inputModeKey) private var inputMode = VolumeClicks.InputMode.touchscreen
+     @AppStorage(VolumeClicks.modeKey) private var volumeMode = VolumeClicks.Mode.delayHold
+     @AppStorage(VolumeClicks.swapKey) private var swapButtons = false
+@@ -62,6 +63,11 @@ struct SettingsView: View {
+                 }
+                 .listRowBackground(Desk.card)
+                 if Device.isPad {
++                    Section("Touch") {
++                        Toggle("Direct Touch", isOn: $directTouch)
++                        Text("Tap where you want to click. Swipe to scroll. Hold, then move to drag. Tap with two fingers to right-click. The hand button in a running Mac switches between direct touch and trackpad.")
++                            .font(.footnote).foregroundStyle(.secondary)
++                    }
+                     Section("Mouse and Trackpad") {
+                         VStack(alignment: .leading, spacing: 4) {
+                             Text("Pointer speed")
+diff --git a/ios/project.yml b/ios/project.yml
+index 43c9c60..e3cfa87 100644
+--- a/ios/project.yml
++++ b/ios/project.yml
+@@ -8,7 +8,7 @@ options:
+ settings:
+   base:
+     # The app and its JIT helper follow this together (the helper's id sits under the app's).
+-    HENGE_BUNDLE_IDENTIFIER: com.henge.app
++    HENGE_BUNDLE_IDENTIFIER: com.henge.touchlab
+     # The app's entitlements file. Override on the xcodebuild command line (the JIT helper doesn't use it, so a
+     # personal team can sign the app with fewer entitlements without touching the helper).
+     HENGE_ENTITLEMENTS: Henge/Henge.entitlements
