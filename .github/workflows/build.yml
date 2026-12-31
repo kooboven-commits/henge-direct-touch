@@ -3,6 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
+    paths: [direct-touch.patch, test.sh, test_input.swift, test_tablet.c, .github/workflows/build.yml]
 permissions:
   contents: read
 concurrency:

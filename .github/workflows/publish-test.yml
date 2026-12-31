@@ -1,0 +1,29 @@
+name: Publish verified iPad artifact
+on:
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: write
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Transfer the validated IPA to the existing test draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          test "$GH_REPO" = "kooboven-commits/henge-direct-touch"
+          path="repos/$GH_REPO/releases/505052072"
+          gh api "$path" > draft.json
+          jq -e '.draft and .prerelease and .tag_name == "touch-0.3-test1" and .target_commitish == "c67355cd8bfaf808f7d9d652dde80c863aa1c0e9"' draft.json
+          gh run download 52922728958 --name HengeTouch
+          echo "686ddbb6bfc7ddc4db776a473e34a11ac6767641d4c0de6fd238db7292c85bf0  HengeTouch.ipa" | sha256sum --check
+          if ! jq -e '.assets[] | select(.name=="HengeTouch.ipa")' draft.json >/dev/null; then
+            gh release upload touch-0.3-test1 HengeTouch.ipa
+          fi
+          gh api "$path" > uploaded.json
+          jq -e '.assets[] | select(.name=="HengeTouch.ipa" and .digest=="sha256:686ddbb6bfc7ddc4db776a473e34a11ac6767641d4c0de6fd238db7292c85bf0")' uploaded.json
+          gh release edit touch-0.3-test1 --draft=false --prerelease
