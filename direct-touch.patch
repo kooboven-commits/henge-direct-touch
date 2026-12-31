@@ -275,13 +275,14 @@ index 934ce9c..58fc11c 100644
  void hv_vm_mouse_hwheel(int dx);
 diff --git a/ios/Henge/DirectTouchInput.swift b/ios/Henge/DirectTouchInput.swift
 new file mode 100644
-index 0000000..950b811
+index 0000000..ad5162f
 --- /dev/null
 +++ b/ios/Henge/DirectTouchInput.swift
-@@ -0,0 +1,121 @@
+@@ -0,0 +1,122 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +// Pure input state. Coordinates are in the local touch overlay, not UIScreen.
 +import Foundation
++import CoreGraphics
 +
 +struct TabletSample: Equatable {
 +    var x: Int32
