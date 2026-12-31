@@ -1,0 +1,106 @@
+name: iPad direct touch
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: direct-touch-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 55
+    env:
+      HUSK: ${{ github.workspace }}/Husk
+      IOS_DEPS: ${{ github.workspace }}/Husk/build/ios-arm64/sysroot
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: patch
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Leviidev/Henge
+          ref: 3956a9fe0a641a77e75b10cb21a0ec8faac1fb69
+          path: Henge
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Leviidev/Husk
+          ref: afe83d45b31194c4cc9f7b3db7ec2c757db8346e
+          path: Husk
+          persist-credentials: false
+      - name: Test direct touch
+        if: hashFiles('patch/direct-touch.patch') != ''
+        run: |
+          git -C Henge apply --check ../patch/direct-touch.patch
+          git -C Henge apply ../patch/direct-touch.patch
+          bash patch/test.sh Henge
+      - name: Cache iOS dependencies
+        uses: actions/cache@v4
+        id: deps
+        with:
+          path: |
+            Husk/build/ios-arm64
+            StikJIT/StikJIT.xcframework
+          key: henge-touch-ios27-husk-afe83d45-stikjit-32287268-v1
+      - name: Set up build tools
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          mkdir -p "$HOME/Desktop"
+          for tool in xcodegen meson ninja pkg-config cmake; do
+            command -v "$tool" >/dev/null || brew install "$tool"
+          done
+      - name: Libraries for iOS
+        if: steps.deps.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if ! command -v rustup >/dev/null; then
+            brew install rustup
+            export PATH="$(brew --prefix rustup)/bin:$PATH"
+          fi
+          rustup default stable
+          rustup target add aarch64-apple-ios
+          cd Husk
+          # Use only the three source packages Henge links.
+          source scripts/sources.sh
+          mkdir -p third_party/build
+          for u in "$FFI_SRC" "$GLIB_SRC" "$SLIRP_SRC"; do
+            curl -fsSL --retry 3 "$u" -o "$RUNNER_TEMP/$(basename "$u")"
+            tar -xf "$RUNNER_TEMP/$(basename "$u")" -C third_party/build
+          done
+          bash scripts/build_ios.sh libffi glib libslirp || { tail -60 build/logs/*.log; exit 1; }
+          bash scripts/build_rppairing_ios.sh
+          cd ../Henge
+          bash ci/build-stikjit.sh "$GITHUB_WORKSPACE/StikJIT"
+      - name: Build and verify IPA
+        if: hashFiles('patch/direct-touch.patch') != ''
+        working-directory: Henge
+        run: |
+          set -euo pipefail
+          zsh ios/scripts/fetch_deps.sh
+          ditto ../StikJIT/StikJIT.xcframework/ios-arm64/StikJIT.framework ios/deps/StikJIT.xcframework/ios-arm64/StikJIT.framework
+          zsh tools/build_ios_restore.sh
+          make -j3 ios-lib
+          zsh ios/scripts/package_ipa.sh
+          mkdir -p ../out
+          cp "$HOME/Desktop/Henge.ipa" ../out/HengeTouch.ipa
+          cd ../out
+          unzip -q HengeTouch.ipa -d "$RUNNER_TEMP/inspect"
+          app="$RUNNER_TEMP/inspect/Payload/Henge.app"
+          codesign --verify --deep --strict "$app"
+          test "$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")" = "com.henge.touchlab"
+          test "$(plutil -extract CFBundleIdentifier raw "$app/PlugIns/HengeJITHelper.appex/Info.plist")" = "com.henge.touchlab.JITHelper"
+          shasum -a 256 HengeTouch.ipa | tee SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        if: hashFiles('patch/direct-touch.patch') != ''
+        with:
+          name: HengeTouch
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
